@@ -1,0 +1,582 @@
+/// ASPRS LAS 1.0–1.4 Point Data Record Formats `0..=10`: `Color`, `WaveformPacket`,
+/// `ClassificationFlags`, complete ASPRS `Classification` enum, `RawPoint`, `Point`,
+/// and zero-allocation streaming `PointIter` (`@derive(Copy)`).
+///
+/// `PointIter.next_point` and `PointIter.next_raw_point` decode directly from `[u8]`
+/// with zero heap allocations (`@budget(max_heap_allocs: 0)` proven across legacy
+/// formats 0–5 and extended formats 6–10, including `extra_bytes` zero-copy slices).
+namespace las_lidar
+
+/// Scale factor (`0.006` degrees per LSB) for extended scan angles (Point Formats 6–10).
+pub const EXTENDED_SCAN_ANGLE_SCALE: f32 = 0.006f32
+
+/// 16-bit-per-channel RGB color attached to LAS Point Formats `2, 3, 5, 7, 8, 10`.
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: u16
+    pub g: u16
+    pub b: u16
+}
+
+@inline(always)
+pub fn Color.new(r: u16, g: u16, b: u16) -> Color {
+    Color { r, g, b }
+}
+
+/// 29-byte Waveform Packet descriptor attached to LAS Point Formats `4, 5, 9, 10`.
+@derive(Copy, Eq, Show)
+pub struct WaveformPacket {
+    pub descriptor_index: u8
+    pub byte_offset: u64
+    pub packet_size: u32
+    pub return_point_location: f32
+    pub x_t: f32
+    pub y_t: f32
+    pub z_t: f32
+}
+
+/// Per-point classification bit flags (bits 5..7 of byte 15 in Formats 0–5;
+/// bits 0..3 of byte 15 in Formats 6–10).
+@derive(Copy, Eq, Show)
+pub struct ClassificationFlags {
+    pub synthetic: bool
+    pub key_point: bool
+    pub withheld: bool
+    pub overlap: bool
+}
+
+@inline(always)
+pub fn ClassificationFlags.none() -> ClassificationFlags {
+    ClassificationFlags {
+        synthetic: false,
+        key_point: false,
+        withheld: false,
+        overlap: false,
+    }
+}
+
+/// Complete ASPRS Standard LiDAR Point Classification table (LAS 1.1–1.4 R15).
+@derive(Copy, Eq, Show)
+pub enum Classification {
+    /// Code `0`: Created, never classified.
+    CreatedNeverClassified
+    /// Code `1`: Unclassified.
+    Unclassified
+    /// Code `2`: Ground.
+    Ground
+    /// Code `3`: Low Vegetation.
+    LowVegetation
+    /// Code `4`: Medium Vegetation.
+    MediumVegetation
+    /// Code `5`: High Vegetation.
+    HighVegetation
+    /// Code `6`: Building.
+    Building
+    /// Code `7`: Low Point (noise).
+    LowPointNoise
+    /// Code `8`: Model Key-point (mass point) / Reserved in 1.4.
+    ModelKeyPoint
+    /// Code `9`: Water.
+    Water
+    /// Code `10`: Rail.
+    Rail
+    /// Code `11`: Road Surface.
+    RoadSurface
+    /// Code `12`: Overlap Points (legacy formats 0–5; Reserved in 6–10).
+    OverlapPoints
+    /// Code `13`: Wire - Guard (Shield).
+    WireGuard
+    /// Code `14`: Wire - Conductor (Phase).
+    WireConductor
+    /// Code `15`: Transmission Tower.
+    TransmissionTower
+    /// Code `16`: Wire-structure Connector (e.g. Insulator).
+    WireStructureConnector
+    /// Code `17`: Bridge Deck.
+    BridgeDeck
+    /// Code `18`: High Noise.
+    HighNoise
+    /// Codes `19..=63`: ASPRS Reserved.
+    Reserved(u8)
+    /// Codes `64..=255`: User Definable.
+    UserDefinable(u8)
+}
+
+/// Decode a raw ASPRS classification byte (`0..=255`) into `Classification`.
+@inline(always)
+pub fn Classification.from_u8(code: u8) -> Classification {
+    match code {
+        0u8 => .CreatedNeverClassified,
+        1u8 => .Unclassified,
+        2u8 => .Ground,
+        3u8 => .LowVegetation,
+        4u8 => .MediumVegetation,
+        5u8 => .HighVegetation,
+        6u8 => .Building,
+        7u8 => .LowPointNoise,
+        8u8 => .ModelKeyPoint,
+        9u8 => .Water,
+        10u8 => .Rail,
+        11u8 => .RoadSurface,
+        12u8 => .OverlapPoints,
+        13u8 => .WireGuard,
+        14u8 => .WireConductor,
+        15u8 => .TransmissionTower,
+        16u8 => .WireStructureConnector,
+        17u8 => .BridgeDeck,
+        18u8 => .HighNoise,
+        _ => if code <= 63u8 { .Reserved(code) } else { .UserDefinable(code) },
+    }
+}
+
+/// Convert `Classification` back to its raw ASPRS byte code (`0..=255`).
+@inline(always)
+pub fn Classification.to_u8(c: Classification) -> u8 {
+    match c {
+        .CreatedNeverClassified => 0u8,
+        .Unclassified => 1u8,
+        .Ground => 2u8,
+        .LowVegetation => 3u8,
+        .MediumVegetation => 4u8,
+        .HighVegetation => 5u8,
+        .Building => 6u8,
+        .LowPointNoise => 7u8,
+        .ModelKeyPoint => 8u8,
+        .Water => 9u8,
+        .Rail => 10u8,
+        .RoadSurface => 11u8,
+        .OverlapPoints => 12u8,
+        .WireGuard => 13u8,
+        .WireConductor => 14u8,
+        .TransmissionTower => 15u8,
+        .WireStructureConnector => 16u8,
+        .BridgeDeck => 17u8,
+        .HighNoise => 18u8,
+        .Reserved(n) => n,
+        .UserDefinable(n) => n,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RawPoint & Point (zero-copy `extra_bytes: [u8]` view, `@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Unscaled wire-level LAS point record (`raw_x/y/z: i32`) with zero-copy `extra_bytes`.
+@derive(Copy, Eq)
+pub struct RawPoint {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub intensity: u16
+    pub return_number: u8
+    pub number_of_returns: u8
+    pub classification_flags: ClassificationFlags
+    pub scanner_channel: u8
+    pub scan_direction: bool
+    pub edge_of_flight_line: bool
+    pub classification: u8
+    pub scan_angle_rank: i8
+    pub scan_angle_raw: i16
+    pub scan_angle_deg: f32
+    pub user_data: u8
+    pub point_source_id: u16
+    pub gps_time: Option<f64>
+    pub color: Option<Color>
+    pub nir: Option<u16>
+    pub waveform: Option<WaveformPacket>
+    pub extra_bytes: [u8]
+}
+
+/// Decoded 3D LAS LiDAR point with world `f64` coordinates (`raw * scale + offset`),
+/// raw `i32` coordinates, all ASPRS attributes, and zero-copy `extra_bytes: [u8]`.
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub raw_x: i32
+    pub raw_y: i32
+    pub raw_z: i32
+    pub intensity: u16
+    pub return_number: u8
+    pub number_of_returns: u8
+    pub classification_flags: ClassificationFlags
+    pub scanner_channel: u8
+    pub scan_direction: bool
+    pub edge_of_flight_line: bool
+    pub classification: u8
+    pub scan_angle_rank: i8
+    pub scan_angle_raw: i16
+    pub scan_angle_deg: f32
+    pub user_data: u8
+    pub point_source_id: u16
+    pub gps_time: Option<f64>
+    pub color: Option<Color>
+    pub nir: Option<u16>
+    pub waveform: Option<WaveformPacket>
+    pub extra_bytes: [u8]
+}
+
+/// Decode `p.classification` into the typed ASPRS `Classification` enum.
+@inline(always)
+pub fn Point.classification_enum(p: Point) -> Classification {
+    Classification.from_u8(p.classification)
+}
+
+/// Decode `rp.classification` into the typed ASPRS `Classification` enum.
+@inline(always)
+pub fn RawPoint.classification_enum(rp: RawPoint) -> Classification {
+    Classification.from_u8(rp.classification)
+}
+
+/// Apply `t` to a `RawPoint`, producing a scaled `Point` with zero copies.
+@inline(always)
+pub fn Point.from_raw(rp: RawPoint, t: Transform) -> Point from { rp } {
+    Point {
+        x: t.apply_x(rp.x),
+        y: t.apply_y(rp.y),
+        z: t.apply_z(rp.z),
+        raw_x: rp.x,
+        raw_y: rp.y,
+        raw_z: rp.z,
+        intensity: rp.intensity,
+        return_number: rp.return_number,
+        number_of_returns: rp.number_of_returns,
+        classification_flags: rp.classification_flags,
+        scanner_channel: rp.scanner_channel,
+        scan_direction: rp.scan_direction,
+        edge_of_flight_line: rp.edge_of_flight_line,
+        classification: rp.classification,
+        scan_angle_rank: rp.scan_angle_rank,
+        scan_angle_raw: rp.scan_angle_raw,
+        scan_angle_deg: rp.scan_angle_deg,
+        user_data: rp.user_data,
+        point_source_id: rp.point_source_id,
+        gps_time: rp.gps_time,
+        color: rp.color,
+        nir: rp.nir,
+        waveform: rp.waveform,
+        extra_bytes: rp.extra_bytes,
+    }
+}
+
+/// Construct a default `Point` at `(x, y, z)` with empty `extra_bytes`.
+@inline(always)
+pub fn Point.xyz(x: f64, y: f64, z: f64) -> Point {
+    Point {
+        x,
+        y,
+        z,
+        raw_x: 0i32,
+        raw_y: 0i32,
+        raw_z: 0i32,
+        intensity: 0u16,
+        return_number: 1u8,
+        number_of_returns: 1u8,
+        classification_flags: ClassificationFlags.none(),
+        scanner_channel: 0u8,
+        scan_direction: false,
+        edge_of_flight_line: false,
+        classification: 0u8,
+        scan_angle_rank: 0i8,
+        scan_angle_raw: 0i16,
+        scan_angle_deg: 0.0f32,
+        user_data: 0u8,
+        point_source_id: 0u16,
+        gps_time: .None,
+        color: .None,
+        nir: .None,
+        waveform: .None,
+        extra_bytes: [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Point decoding helpers (inlined, zero-alloc)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn decode_color_at(buf: [u8], at: u64) -> Color {
+    Color {
+        r: std.bytes.load_u16_le(buf, at),
+        g: std.bytes.load_u16_le(buf, at + 2u64),
+        b: std.bytes.load_u16_le(buf, at + 4u64),
+    }
+}
+
+@inline(always)
+priv fn decode_waveform_at(buf: [u8], at: u64) -> WaveformPacket {
+    WaveformPacket {
+        descriptor_index: buf[at],
+        byte_offset: std.bytes.load_u64_le(buf, at + 1u64),
+        packet_size: std.bytes.load_u32_le(buf, at + 9u64),
+        return_point_location: load_f32_le(buf, at + 13u64),
+        x_t: load_f32_le(buf, at + 17u64),
+        y_t: load_f32_le(buf, at + 21u64),
+        z_t: load_f32_le(buf, at + 25u64),
+    }
+}
+
+@inline(always)
+priv fn decode_raw_point_at(
+    buf: [u8],
+    at: u64,
+    format: u8,
+    min_len: u64,
+    record_len: u64,
+) -> RawPoint from { buf } {
+    let rx: i32 = std.bytes.load_i32_le(buf, at)
+    let ry: i32 = std.bytes.load_i32_le(buf, at + 4u64)
+    let rz: i32 = std.bytes.load_i32_le(buf, at + 8u64)
+    let intensity: u16 = std.bytes.load_u16_le(buf, at + 12u64)
+    let extra: [u8] = if record_len > min_len {
+        buf[at + min_len..at + record_len]
+    } else {
+        buf[at + min_len..at + min_len]
+    }
+
+    if format < 6u8 {
+        // Legacy Point Data Record Formats 0..=5
+        let f0: u8 = buf[at + 14u64]
+        let f1: u8 = buf[at + 15u64]
+        let return_number: u8 = f0 & 0x07u8
+        let number_of_returns: u8 = (f0 >> 3u8) & 0x07u8
+        let scan_direction: bool = ((f0 >> 6u8) & 0x01u8) != 0u8
+        let edge_of_flight_line: bool = (f0 >> 7u8) != 0u8
+
+        let classification: u8 = f1 & 0x1Fu8
+        let flags: ClassificationFlags = ClassificationFlags {
+            synthetic: ((f1 >> 5u8) & 0x01u8) != 0u8,
+            key_point: ((f1 >> 6u8) & 0x01u8) != 0u8,
+            withheld: (f1 >> 7u8) != 0u8,
+            overlap: classification == 12u8,
+        }
+
+        let scan_angle_rank: i8 = buf[at + 16u64].to_i8()
+        let user_data: u8 = buf[at + 17u64]
+        let point_source_id: u16 = std.bytes.load_u16_le(buf, at + 18u64)
+
+        let gps_time: Option<f64> = match format {
+            1u8 | 3u8 | 4u8 | 5u8 => .Some(load_f64_le(buf, at + 20u64)),
+            _ => .None,
+        }
+        let color: Option<Color> = match format {
+            2u8 => .Some(decode_color_at(buf, at + 20u64)),
+            3u8 | 5u8 => .Some(decode_color_at(buf, at + 28u64)),
+            _ => .None,
+        }
+        let waveform: Option<WaveformPacket> = match format {
+            4u8 => .Some(decode_waveform_at(buf, at + 28u64)),
+            5u8 => .Some(decode_waveform_at(buf, at + 34u64)),
+            _ => .None,
+        }
+
+        return RawPoint {
+            x: rx,
+            y: ry,
+            z: rz,
+            intensity,
+            return_number,
+            number_of_returns,
+            classification_flags: flags,
+            scanner_channel: 0u8,
+            scan_direction,
+            edge_of_flight_line,
+            classification,
+            scan_angle_rank,
+            scan_angle_raw: scan_angle_rank.to_i16(),
+            scan_angle_deg: scan_angle_rank.to_f32(),
+            user_data,
+            point_source_id,
+            gps_time,
+            color,
+            nir: .None,
+            waveform,
+            extra_bytes: extra,
+        }
+    }
+
+    // Extended Point Data Record Formats 6..=10 (LAS 1.4)
+    let f0: u8 = buf[at + 14u64]
+    let f1: u8 = buf[at + 15u64]
+    let return_number: u8 = f0 & 0x0Fu8
+    let number_of_returns: u8 = (f0 >> 4u8) & 0x0Fu8
+
+    let flags: ClassificationFlags = ClassificationFlags {
+        synthetic: (f1 & 0x01u8) != 0u8,
+        key_point: (f1 & 0x02u8) != 0u8,
+        withheld: (f1 & 0x04u8) != 0u8,
+        overlap: (f1 & 0x08u8) != 0u8,
+    }
+    let scanner_channel: u8 = (f1 >> 4u8) & 0x03u8
+    let scan_direction: bool = ((f1 >> 6u8) & 0x01u8) != 0u8
+    let edge_of_flight_line: bool = (f1 >> 7u8) != 0u8
+
+    let classification: u8 = buf[at + 16u64]
+    let user_data: u8 = buf[at + 17u64]
+    let scan_angle_raw: i16 = std.bytes.load_i16_le(buf, at + 18u64)
+    let scan_angle_deg: f32 = scan_angle_raw.to_f32() * EXTENDED_SCAN_ANGLE_SCALE
+    let scan_angle_rank: i8 = scan_angle_deg.round().to_i8()
+    let point_source_id: u16 = std.bytes.load_u16_le(buf, at + 20u64)
+    let gps_time: Option<f64> = .Some(load_f64_le(buf, at + 22u64))
+
+    let color: Option<Color> = match format {
+        7u8 | 8u8 | 10u8 => .Some(decode_color_at(buf, at + 30u64)),
+        _ => .None,
+    }
+    let nir: Option<u16> = match format {
+        8u8 | 10u8 => .Some(std.bytes.load_u16_le(buf, at + 36u64)),
+        _ => .None,
+    }
+    let waveform: Option<WaveformPacket> = match format {
+        9u8 => .Some(decode_waveform_at(buf, at + 30u64)),
+        10u8 => .Some(decode_waveform_at(buf, at + 38u64)),
+        _ => .None,
+    }
+
+    RawPoint {
+        x: rx,
+        y: ry,
+        z: rz,
+        intensity,
+        return_number,
+        number_of_returns,
+        classification_flags: flags,
+        scanner_channel,
+        scan_direction,
+        edge_of_flight_line,
+        classification,
+        scan_angle_rank,
+        scan_angle_raw,
+        scan_angle_deg,
+        user_data,
+        point_source_id,
+        gps_time,
+        color,
+        nir,
+        waveform,
+        extra_bytes: extra,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation PointIter (`@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming iterator over all point records in a LAS 1.0–1.4 file.
+///
+/// Validates the entire point byte span up front in `PointIter.new`, making
+/// `next_point` and `next_raw_point` strictly allocation-free and infallible.
+@derive(Copy)
+pub struct PointIter {
+    pub buf: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub record_len: u64
+    pub min_len: u64
+    pub format: u8
+    pub transform: Transform
+}
+
+/// Construct a validated zero-allocation `PointIter` from `header` and `data`.
+pub fn PointIter.new(header: Header, data: [u8]) -> PointIter from { data } fails { LasError } {
+    let min_u16: u16 = point_format_min_length(header.point_data_record_format)?
+    if header.point_data_record_length < min_u16 {
+        fail .PointRecordLengthTooSmall {
+            format: header.point_data_record_format,
+            length: header.point_data_record_length,
+            min_length: min_u16,
+        }
+    }
+    let count: u64 = header.number_of_point_records()
+    let rec_len: u64 = header.point_data_record_length.to_u64()
+    let byte_len: u64 = checked_mul_u64(count, rec_len)?
+    let start: u64 = header.offset_to_point_data.to_u64()
+    let end: u64 = checked_add_u64(start, byte_len)?
+    if end > data.len() {
+        fail .PointDataOutOfBounds { needed: end, available: data.len() }
+    }
+    PointIter {
+        buf: data,
+        pos: start,
+        remaining: count,
+        record_len: rec_len,
+        min_len: min_u16.to_u64(),
+        format: header.point_data_record_format,
+        transform: header.transform,
+    }
+}
+
+/// Convenience helper: create a zero-allocation `PointIter` for `h` over `data`.
+@inline(always)
+pub fn Header.points(h: Header, data: [u8]) -> PointIter from { data } fails { LasError } {
+    PointIter.new(h, data)?
+}
+
+/// Remaining unread point count.
+@inline(always)
+pub fn PointIter.len(it: PointIter) -> u64 {
+    it.remaining
+}
+
+/// True if no unread points remain.
+@inline(always)
+pub fn PointIter.is_empty(it: PointIter) -> bool {
+    it.remaining == 0u64
+}
+
+/// Decode and yield the next unscaled `RawPoint` in zero heap allocations.
+@inline(always)
+pub fn PointIter.next_raw_point(mut it: PointIter) -> Option<RawPoint> from { it } {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + it.record_len
+    it.remaining -= 1u64
+    .Some(decode_raw_point_at(it.buf, at, it.format, it.min_len, it.record_len))
+}
+
+/// Decode and yield the next scaled world-coordinate `Point` in zero heap allocations.
+@inline(always)
+pub fn PointIter.next_point(mut it: PointIter) -> Option<Point> from { it } {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + it.record_len
+    it.remaining -= 1u64
+    let rp: RawPoint = decode_raw_point_at(it.buf, at, it.format, it.min_len, it.record_len)
+    let t: Transform = it.transform
+    let extra: [u8] = if it.record_len > it.min_len {
+        it.buf[at + it.min_len..at + it.record_len]
+    } else {
+        it.buf[at + it.min_len..at + it.min_len]
+    }
+    .Some(Point {
+        x: t.apply_x(rp.x),
+        y: t.apply_y(rp.y),
+        z: t.apply_z(rp.z),
+        raw_x: rp.x,
+        raw_y: rp.y,
+        raw_z: rp.z,
+        intensity: rp.intensity,
+        return_number: rp.return_number,
+        number_of_returns: rp.number_of_returns,
+        classification_flags: rp.classification_flags,
+        scanner_channel: rp.scanner_channel,
+        scan_direction: rp.scan_direction,
+        edge_of_flight_line: rp.edge_of_flight_line,
+        classification: rp.classification,
+        scan_angle_rank: rp.scan_angle_rank,
+        scan_angle_raw: rp.scan_angle_raw,
+        scan_angle_deg: rp.scan_angle_deg,
+        user_data: rp.user_data,
+        point_source_id: rp.point_source_id,
+        gps_time: rp.gps_time,
+        color: rp.color,
+        nir: rp.nir,
+        waveform: rp.waveform,
+        extra_bytes: extra,
+    })
+}

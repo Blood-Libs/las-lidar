@@ -1,0 +1,816 @@
+/// ASPRS LAS 1.0–1.4 Public Header Block (`Header`), `Version`, `GlobalEncoding`,
+/// `Transform`, `Bounds`, and `PointFormatInfo` (formats `0..=10` + explicit LAZ
+/// compression bit detection).
+///
+/// All core types are `@derive(Copy)` and parse directly from `[u8]` with zero heap
+/// allocations and strict bounds/overflow validation.
+namespace las_lidar
+
+/// Required 4-byte ASCII magic signature `"LASF"` (`0x4C 0x41 0x53 0x46`).
+pub const LAS_MAGIC: [u8; 4] = [76u8, 65u8, 83u8, 70u8]
+
+/// Public Header Block size in bytes for LAS 1.0, 1.1, and 1.2.
+pub const HEADER_SIZE_1_2: u16 = 227u16
+
+/// Public Header Block size in bytes for LAS 1.3 (adds 8-byte waveform offset).
+pub const HEADER_SIZE_1_3: u16 = 235u16
+
+/// Public Header Block size in bytes for LAS 1.4 (adds EVLR + 64-bit point counters).
+pub const HEADER_SIZE_1_4: u16 = 375u16
+
+/// Global Encoding bit 0: GPS Time Type (`0` = GPS Week Time, `1` = Adjusted Standard GPS Time).
+pub const GLOBAL_ENC_GPS_TIME_TYPE: u16 = 0x0001u16
+
+/// Global Encoding bit 1: Waveform Data Packets Internal (LAS 1.3; deprecated in 1.4).
+pub const GLOBAL_ENC_WAVEFORM_INTERNAL: u16 = 0x0002u16
+
+/// Global Encoding bit 2: Waveform Data Packets External (LAS 1.3+).
+pub const GLOBAL_ENC_WAVEFORM_EXTERNAL: u16 = 0x0004u16
+
+/// Global Encoding bit 3: Return numbers synthetically generated (LAS 1.3+).
+pub const GLOBAL_ENC_SYNTHETIC_RETURN: u16 = 0x0008u16
+
+/// Global Encoding bit 4: Coordinate Reference System is WKT (LAS 1.4).
+pub const GLOBAL_ENC_WKT_CRS: u16 = 0x0010u16
+
+/// Bit 7 mask in `point_data_record_format` indicating LASzip (LAZ) compression.
+pub const LAZ_COMPRESSED_BIT: u8 = 0x80u8
+
+// ---------------------------------------------------------------------------
+// Version
+// ---------------------------------------------------------------------------
+
+/// ASPRS LAS format version (`1.0` through `1.4`).
+@derive(Copy, Eq, Ord, Show)
+pub struct Version {
+    pub major: u8
+    pub minor: u8
+}
+
+@inline(always)
+pub fn Version.new(major: u8, minor: u8) -> Version {
+    Version { major, minor }
+}
+
+@inline(always)
+pub fn Version.v1_0() -> Version { Version { major: 1u8, minor: 0u8 } }
+@inline(always)
+pub fn Version.v1_1() -> Version { Version { major: 1u8, minor: 1u8 } }
+@inline(always)
+pub fn Version.v1_2() -> Version { Version { major: 1u8, minor: 2u8 } }
+@inline(always)
+pub fn Version.v1_3() -> Version { Version { major: 1u8, minor: 3u8 } }
+@inline(always)
+pub fn Version.v1_4() -> Version { Version { major: 1u8, minor: 4u8 } }
+
+/// True if `v` is within the supported ASPRS specification range `1.0..=1.4`.
+@inline(always)
+pub fn Version.is_supported(v: Version) -> bool {
+    v.major == 1u8 && v.minor <= 4u8
+}
+
+/// Minimum Public Header Block byte size required by the ASPRS specification for `v`.
+@inline(always)
+pub fn Version.min_header_size(v: Version) -> u16 {
+    if v.minor <= 2u8 {
+        HEADER_SIZE_1_2
+    } else if v.minor == 3u8 {
+        HEADER_SIZE_1_3
+    } else {
+        HEADER_SIZE_1_4
+    }
+}
+
+/// True if this version includes `start_of_waveform_data` in the header (`1.3` and `1.4`).
+@inline(always)
+pub fn Version.supports_waveforms(v: Version) -> bool {
+    v.major == 1u8 && v.minor >= 3u8 && v.minor <= 4u8
+}
+
+/// True if this version supports EVLRs, WKT CRS, and 64-bit point counters (`1.4`).
+@inline(always)
+pub fn Version.supports_evlrs(v: Version) -> bool {
+    v.major == 1u8 && v.minor == 4u8
+}
+
+/// True if this version supports 64-bit extended point counts and 15 return counters (`1.4`).
+@inline(always)
+pub fn Version.supports_large_files(v: Version) -> bool {
+    v.major == 1u8 && v.minor == 4u8
+}
+
+/// True if `format` (`0..=10`) is defined for this LAS version.
+@inline(always)
+pub fn Version.supports_point_format(v: Version, format: u8) -> bool {
+    if v.major != 1u8 {
+        return false
+    }
+    match v.minor {
+        0u8 | 1u8 => format <= 1u8,
+        2u8 => format <= 3u8,
+        3u8 => format <= 5u8,
+        4u8 => format <= 10u8,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GlobalEncoding & GpsTimeType
+// ---------------------------------------------------------------------------
+
+/// Meaning of GPS timestamps stored in LAS point records (Global Encoding bit 0).
+@derive(Copy, Eq, Show)
+pub enum GpsTimeType {
+    /// GPS Week Time (seconds since Sunday 00:00:00 GPS time).
+    Week
+    /// Adjusted Standard GPS Time (Standard GPS Time minus `1e9`).
+    AdjustedStandard
+}
+
+/// 16-bit Global Encoding bitfield in the LAS Public Header Block (offset `6..8`).
+@derive(Copy, Eq, Show)
+pub struct GlobalEncoding {
+    pub raw: u16
+}
+
+@inline(always)
+pub fn GlobalEncoding.zero() -> GlobalEncoding {
+    GlobalEncoding { raw: 0u16 }
+}
+
+@inline(always)
+pub fn GlobalEncoding.from_raw(raw: u16) -> GlobalEncoding {
+    GlobalEncoding { raw }
+}
+
+@inline(always)
+pub fn GlobalEncoding.with_gps_time_type(g: GlobalEncoding, t: GpsTimeType) -> GlobalEncoding {
+    let cleared: u16 = g.raw & ~GLOBAL_ENC_GPS_TIME_TYPE
+    let bit: u16 = match t {
+        .Week => 0u16,
+        .AdjustedStandard => GLOBAL_ENC_GPS_TIME_TYPE,
+    }
+    GlobalEncoding { raw: cleared | bit }
+}
+
+@inline(always)
+pub fn GlobalEncoding.with_waveform_internal(g: GlobalEncoding, enabled: bool) -> GlobalEncoding {
+    let raw: u16 = if enabled {
+        g.raw | GLOBAL_ENC_WAVEFORM_INTERNAL
+    } else {
+        g.raw & ~GLOBAL_ENC_WAVEFORM_INTERNAL
+    }
+    GlobalEncoding { raw }
+}
+
+@inline(always)
+pub fn GlobalEncoding.with_waveform_external(g: GlobalEncoding, enabled: bool) -> GlobalEncoding {
+    let raw: u16 = if enabled {
+        g.raw | GLOBAL_ENC_WAVEFORM_EXTERNAL
+    } else {
+        g.raw & ~GLOBAL_ENC_WAVEFORM_EXTERNAL
+    }
+    GlobalEncoding { raw }
+}
+
+@inline(always)
+pub fn GlobalEncoding.with_synthetic_return(g: GlobalEncoding, enabled: bool) -> GlobalEncoding {
+    let raw: u16 = if enabled {
+        g.raw | GLOBAL_ENC_SYNTHETIC_RETURN
+    } else {
+        g.raw & ~GLOBAL_ENC_SYNTHETIC_RETURN
+    }
+    GlobalEncoding { raw }
+}
+
+@inline(always)
+pub fn GlobalEncoding.with_wkt_crs(g: GlobalEncoding, enabled: bool) -> GlobalEncoding {
+    let raw: u16 = if enabled {
+        g.raw | GLOBAL_ENC_WKT_CRS
+    } else {
+        g.raw & ~GLOBAL_ENC_WKT_CRS
+    }
+    GlobalEncoding { raw }
+}
+
+@inline(always)
+pub fn GlobalEncoding.gps_time_type(g: GlobalEncoding) -> GpsTimeType {
+    if (g.raw & GLOBAL_ENC_GPS_TIME_TYPE) != 0u16 {
+        .AdjustedStandard
+    } else {
+        .Week
+    }
+}
+
+@inline(always)
+pub fn GlobalEncoding.waveform_internal(g: GlobalEncoding) -> bool {
+    (g.raw & GLOBAL_ENC_WAVEFORM_INTERNAL) != 0u16
+}
+
+@inline(always)
+pub fn GlobalEncoding.waveform_external(g: GlobalEncoding) -> bool {
+    (g.raw & GLOBAL_ENC_WAVEFORM_EXTERNAL) != 0u16
+}
+
+@inline(always)
+pub fn GlobalEncoding.synthetic_return_numbers(g: GlobalEncoding) -> bool {
+    (g.raw & GLOBAL_ENC_SYNTHETIC_RETURN) != 0u16
+}
+
+@inline(always)
+pub fn GlobalEncoding.wkt_crs(g: GlobalEncoding) -> bool {
+    (g.raw & GLOBAL_ENC_WKT_CRS) != 0u16
+}
+
+// ---------------------------------------------------------------------------
+// PointFormatInfo (Formats 0..=10 + LAZ detection)
+// ---------------------------------------------------------------------------
+
+/// Metadata and fixed minimum byte length for an uncompressed ASPRS LAS Point Data Record Format.
+@derive(Copy, Eq, Show)
+pub struct PointFormatInfo {
+    pub id: u8
+    pub min_length: u16
+    pub is_extended: bool
+    pub has_gps_time: bool
+    pub has_color: bool
+    pub has_nir: bool
+    pub has_waveform: bool
+}
+
+/// Return the specification minimum byte length for point format `0..=10`.
+/// Rejects LAZ-compressed format IDs (`>= 128`) with `CompressedLazUnsupported`.
+@inline(always)
+pub fn point_format_min_length(raw_format: u8) -> u16 fails { LasError } {
+    if (raw_format & LAZ_COMPRESSED_BIT) != 0u8 {
+        fail .CompressedLazUnsupported { raw_format }
+    }
+    match raw_format {
+        0u8 => 20u16,
+        1u8 => 28u16,
+        2u8 => 26u16,
+        3u8 => 34u16,
+        4u8 => 57u16,
+        5u8 => 63u16,
+        6u8 => 30u16,
+        7u8 => 36u16,
+        8u8 => 38u16,
+        9u8 => 59u16,
+        10u8 => 67u16,
+        _ => fail .InvalidPointFormat { format: raw_format },
+    }
+}
+
+/// Decode a raw header `point_data_record_format` byte into `PointFormatInfo`.
+/// Explicitly flags LAZ-compressed IDs (`>= 128`) with `LasError.CompressedLazUnsupported`.
+@inline(always)
+pub fn PointFormatInfo.from_raw(raw_format: u8) -> PointFormatInfo fails { LasError } {
+    let min_length: u16 = point_format_min_length(raw_format)?
+    PointFormatInfo {
+        id: raw_format,
+        min_length,
+        is_extended: raw_format >= 6u8,
+        has_gps_time: raw_format != 0u8 && raw_format != 2u8,
+        has_color: raw_format == 2u8
+            || raw_format == 3u8
+            || raw_format == 5u8
+            || raw_format == 7u8
+            || raw_format == 8u8
+            || raw_format == 10u8,
+        has_nir: raw_format == 8u8 || raw_format == 10u8,
+        has_waveform: raw_format == 4u8
+            || raw_format == 5u8
+            || raw_format == 9u8
+            || raw_format == 10u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transform & Bounds
+// ---------------------------------------------------------------------------
+
+/// 3D affine coordinate transform (`world = raw * scale + offset`) from the LAS header.
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub scale_x: f64
+    pub scale_y: f64
+    pub scale_z: f64
+    pub offset_x: f64
+    pub offset_y: f64
+    pub offset_z: f64
+}
+
+/// Standard default transform (`scale = 0.001`, `offset = 0.0` on all axes).
+@inline(always)
+pub fn Transform.default() -> Transform {
+    Transform {
+        scale_x: 0.001f64,
+        scale_y: 0.001f64,
+        scale_z: 0.001f64,
+        offset_x: 0.0f64,
+        offset_y: 0.0f64,
+        offset_z: 0.0f64,
+    }
+}
+
+/// Uniform-scale transform with explicit offsets.
+@inline(always)
+pub fn Transform.uniform(scale: f64, offset_x: f64, offset_y: f64, offset_z: f64) -> Transform {
+    Transform {
+        scale_x: scale,
+        scale_y: scale,
+        scale_z: scale,
+        offset_x,
+        offset_y,
+        offset_z,
+    }
+}
+
+/// Validate that all scales are finite non-zero and all offsets are finite.
+@inline(always)
+pub fn Transform.validate(t: Transform) fails { LasError } {
+    if !t.scale_x.is_finite() || !t.scale_y.is_finite() || !t.scale_z.is_finite()
+        || t.scale_x == 0.0f64 || t.scale_y == 0.0f64 || t.scale_z == 0.0f64
+    {
+        fail .InvalidScaleFactor
+    }
+    if !t.offset_x.is_finite() || !t.offset_y.is_finite() || !t.offset_z.is_finite() {
+        fail .InvalidOffset
+    }
+}
+
+@inline(always)
+pub fn Transform.apply_x(t: Transform, raw_x: i32) -> f64 {
+    t.scale_x * raw_x.to_f64() + t.offset_x
+}
+
+@inline(always)
+pub fn Transform.apply_y(t: Transform, raw_y: i32) -> f64 {
+    t.scale_y * raw_y.to_f64() + t.offset_y
+}
+
+@inline(always)
+pub fn Transform.apply_z(t: Transform, raw_z: i32) -> f64 {
+    t.scale_z * raw_z.to_f64() + t.offset_z
+}
+
+priv fn inverse_axis(val: f64, scale: f64, offset: f64) -> i32 fails { LasError } {
+    if !val.is_finite() || !scale.is_finite() || scale == 0.0f64 || !offset.is_finite() {
+        fail .CoordinateOutOfRange
+    }
+    let scaled: f64 = ((val - offset) / scale).round()
+    if !scaled.is_finite()
+        || scaled < std.i32.MIN.to_f64()
+        || scaled > std.i32.MAX.to_f64()
+    {
+        fail .CoordinateOutOfRange
+    }
+    scaled.to_i32()
+}
+
+/// Convert world X coordinate back into its quantized `i32` wire representation.
+pub fn Transform.inverse_x(t: Transform, x: f64) -> i32 fails { LasError } {
+    inverse_axis(x, t.scale_x, t.offset_x)?
+}
+
+/// Convert world Y coordinate back into its quantized `i32` wire representation.
+pub fn Transform.inverse_y(t: Transform, y: f64) -> i32 fails { LasError } {
+    inverse_axis(y, t.scale_y, t.offset_y)?
+}
+
+/// Convert world Z coordinate back into its quantized `i32` wire representation.
+pub fn Transform.inverse_z(t: Transform, z: f64) -> i32 fails { LasError } {
+    inverse_axis(z, t.scale_z, t.offset_z)?
+}
+
+/// 3D axis-aligned bounding box of world coordinates in the LAS Public Header Block.
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub min_x: f64
+    pub max_x: f64
+    pub min_y: f64
+    pub max_y: f64
+    pub min_z: f64
+    pub max_z: f64
+}
+
+/// Uninitialized empty bounding box (`min = +inf`, `max = -inf`).
+@inline(always)
+pub fn Bounds.empty() -> Bounds {
+    Bounds {
+        min_x: std.f64.INFINITY,
+        max_x: std.f64.NEG_INFINITY,
+        min_y: std.f64.INFINITY,
+        max_y: std.f64.NEG_INFINITY,
+        min_z: std.f64.INFINITY,
+        max_z: std.f64.NEG_INFINITY,
+    }
+}
+
+/// Zero bounding box (`0.0` on all axes, used when writing a LAS file with 0 points).
+@inline(always)
+pub fn Bounds.zero() -> Bounds {
+    Bounds {
+        min_x: 0.0f64,
+        max_x: 0.0f64,
+        min_y: 0.0f64,
+        max_y: 0.0f64,
+        min_z: 0.0f64,
+        max_z: 0.0f64,
+    }
+}
+
+/// Expand `b` in place to enclose `(x, y, z)`.
+@inline(always)
+pub fn Bounds.grow(mut b: Bounds, x: f64, y: f64, z: f64) {
+    if x < b.min_x { b.min_x = x }
+    if x > b.max_x { b.max_x = x }
+    if y < b.min_y { b.min_y = y }
+    if y > b.max_y { b.max_y = y }
+    if z < b.min_z { b.min_z = z }
+    if z > b.max_z { b.max_z = z }
+}
+
+/// True if `(x, y, z)` lies inside `b` (inclusive).
+@inline(always)
+pub fn Bounds.contains(b: Bounds, x: f64, y: f64, z: f64) -> bool {
+    x >= b.min_x && x <= b.max_x
+        && y >= b.min_y && y <= b.max_y
+        && z >= b.min_z && z <= b.max_z
+}
+
+/// True if two bounding boxes intersect (inclusive).
+@inline(always)
+pub fn Bounds.intersects(a: Bounds, b: Bounds) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x
+        && a.min_y <= b.max_y && a.max_y >= b.min_y
+        && a.min_z <= b.max_z && a.max_z >= b.min_z
+}
+
+// ---------------------------------------------------------------------------
+// Public Header Block (`Header`)
+// ---------------------------------------------------------------------------
+
+/// Decoded ASPRS LAS 1.0–1.4 Public Header Block (stack-allocated, zero heap allocations).
+@derive(Eq)
+pub struct Header {
+    pub file_source_id: u16
+    pub global_encoding: GlobalEncoding
+    pub guid: [u8; 16]
+    pub version: Version
+    pub system_identifier: [u8; 32]
+    pub generating_software: [u8; 32]
+    pub creation_day_of_year: u16
+    pub creation_year: u16
+    pub header_size: u16
+    pub offset_to_point_data: u32
+    pub number_of_vlrs: u32
+    pub point_data_record_format: u8
+    pub point_data_record_length: u16
+    pub legacy_number_of_point_records: u32
+    pub legacy_number_of_points_by_return: [u32; 5]
+    pub transform: Transform
+    pub bounds: Bounds
+    /// LAS 1.3 & 1.4: byte offset to Waveform Data Packet Record (`0` if absent / LAS 1.0–1.2).
+    pub start_of_waveform_data: u64
+    /// LAS 1.4: byte offset to first EVLR (`0` if absent / LAS 1.0–1.3).
+    pub start_of_first_evlr: u64
+    /// LAS 1.4: count of EVLRs after point data (`0` for LAS 1.0–1.3).
+    pub number_of_evlrs: u32
+    /// LAS 1.4: 64-bit extended total point count (`0` for LAS 1.0–1.3).
+    pub extended_number_of_point_records: u64
+    /// LAS 1.4: 64-bit extended per-return point counts for returns `1..=15`.
+    pub extended_number_of_points_by_return: [u64; 15]
+}
+
+/// Effective total number of point records in `h`.
+///
+/// Follows ASPRS LAS 1.4 R15 rules: for LAS 1.4, if the legacy 32-bit counter is `0`,
+/// returns `extended_number_of_point_records`; otherwise returns the legacy counter.
+@inline(always)
+pub fn Header.number_of_point_records(h: Header) -> u64 {
+    if h.version.supports_large_files() && h.legacy_number_of_point_records == 0u32 {
+        h.extended_number_of_point_records
+    } else {
+        h.legacy_number_of_point_records.to_u64()
+    }
+}
+
+/// Effective number of points for 1-based `return_num` (`1..=15`; `0` if out of range).
+@inline(always)
+pub fn Header.number_of_points_by_return(h: Header, return_num: u8) -> u64 {
+    if return_num == 0u8 || return_num > 15u8 {
+        return 0u64
+    }
+    let idx: u64 = (return_num - 1u8).to_u64()
+    if h.version.supports_large_files() {
+        let has_legacy: bool = h.legacy_number_of_points_by_return[0u64] != 0u32
+            || h.legacy_number_of_points_by_return[1u64] != 0u32
+            || h.legacy_number_of_points_by_return[2u64] != 0u32
+            || h.legacy_number_of_points_by_return[3u64] != 0u32
+            || h.legacy_number_of_points_by_return[4u64] != 0u32
+        if has_legacy {
+            if idx < 5u64 { h.legacy_number_of_points_by_return[idx].to_u64() } else { 0u64 }
+        } else {
+            h.extended_number_of_points_by_return[idx]
+        }
+    } else if idx < 5u64 {
+        h.legacy_number_of_points_by_return[idx].to_u64()
+    } else {
+        0u64
+    }
+}
+
+/// Major LAS version byte (always `1`).
+@inline(always)
+pub fn Header.version_major(h: Header) -> u8 {
+    h.version.major
+}
+
+/// Minor LAS version byte (`0..=4`).
+@inline(always)
+pub fn Header.version_minor(h: Header) -> u8 {
+    h.version.minor
+}
+
+/// Decoded `PointFormatInfo` for this header's `point_data_record_format`.
+@inline(always)
+pub fn Header.point_format_info(h: Header) -> PointFormatInfo fails { LasError } {
+    PointFormatInfo.from_raw(h.point_data_record_format)?
+}
+
+/// Number of user-defined extra bytes appended to every point record (`0` if exact format length).
+@inline(always)
+pub fn Header.extra_bytes_len(h: Header) -> u16 fails { LasError } {
+    let min_len: u16 = point_format_min_length(h.point_data_record_format)?
+    if h.point_data_record_length < min_len {
+        fail .PointRecordLengthTooSmall {
+            format: h.point_data_record_format,
+            length: h.point_data_record_length,
+            min_length: min_len,
+        }
+    }
+    h.point_data_record_length - min_len
+}
+
+/// Checked byte offset of the first byte immediately following all point records.
+@inline(always)
+pub fn Header.point_data_end(h: Header) -> u64 fails { LasError } {
+    let count: u64 = h.number_of_point_records()
+    let byte_len: u64 = checked_mul_u64(count, h.point_data_record_length.to_u64())?
+    checked_add_u64(h.offset_to_point_data.to_u64(), byte_len)?
+}
+
+/// True if this LAS 1.4 header declares at least one EVLR with a non-zero offset.
+@inline(always)
+pub fn Header.has_evlrs(h: Header) -> bool {
+    h.version.supports_evlrs() && h.number_of_evlrs > 0u32 && h.start_of_first_evlr > 0u64
+}
+
+/// True if `data` starts with the 4-byte `"LASF"` signature.
+@inline(always)
+pub fn is_las_magic(data: [u8]) -> bool {
+    data.len() >= 4u64
+        && data[0u64] == 76u8
+        && data[1u64] == 65u8
+        && data[2u64] == 83u8
+        && data[3u64] == 70u8
+}
+
+/// Parse and strictly validate an ASPRS LAS 1.0–1.4 Public Header Block from `data`
+/// in zero heap allocations.
+pub fn Header.parse(data: [u8]) -> Header fails { LasError } {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        fail .Truncated { needed: 4u64, available: n }
+    }
+    if data[0u64] != 76u8 || data[1u64] != 65u8 || data[2u64] != 83u8 || data[3u64] != 70u8 {
+        fail .InvalidMagic {
+            b0: data[0u64],
+            b1: data[1u64],
+            b2: data[2u64],
+            b3: data[3u64],
+        }
+    }
+    if n < HEADER_SIZE_1_2.to_u64() {
+        fail .Truncated { needed: HEADER_SIZE_1_2.to_u64(), available: n }
+    }
+
+    let file_source_id: u16 = std.bytes.load_u16_le(data, 4u64)
+    let global_encoding: GlobalEncoding = GlobalEncoding.from_raw(std.bytes.load_u16_le(data, 6u64))
+    let guid: [u8; 16] = read_fixed_16(data, 8u64)
+    let version: Version = Version { major: data[24u64], minor: data[25u64] }
+    if !version.is_supported() {
+        fail .UnsupportedVersion { major: version.major, minor: version.minor }
+    }
+
+    let min_hdr: u16 = version.min_header_size()
+    let header_size: u16 = std.bytes.load_u16_le(data, 94u64)
+    if header_size < min_hdr {
+        fail .InvalidHeaderSize {
+            version_minor: version.minor,
+            size: header_size,
+            min_size: min_hdr,
+        }
+    }
+    if n < header_size.to_u64() {
+        fail .Truncated { needed: header_size.to_u64(), available: n }
+    }
+
+    let offset_to_point_data: u32 = std.bytes.load_u32_le(data, 96u64)
+    if offset_to_point_data.to_u64() < header_size.to_u64()
+        || offset_to_point_data.to_u64() > n
+    {
+        fail .InvalidOffsetToPointData {
+            offset: offset_to_point_data,
+            min_offset: header_size.to_u64(),
+        }
+    }
+
+    let number_of_vlrs: u32 = std.bytes.load_u32_le(data, 100u64)
+    let raw_fmt: u8 = data[104u64]
+    let fmt_info: PointFormatInfo = PointFormatInfo.from_raw(raw_fmt)?
+    let point_data_record_length: u16 = std.bytes.load_u16_le(data, 105u64)
+    if point_data_record_length < fmt_info.min_length {
+        fail .PointRecordLengthTooSmall {
+            format: fmt_info.id,
+            length: point_data_record_length,
+            min_length: fmt_info.min_length,
+        }
+    }
+
+    let system_identifier: [u8; 32] = read_fixed_32(data, 26u64)
+    let generating_software: [u8; 32] = read_fixed_32(data, 58u64)
+    let creation_day_of_year: u16 = std.bytes.load_u16_le(data, 90u64)
+    let creation_year: u16 = std.bytes.load_u16_le(data, 92u64)
+
+    let legacy_number_of_point_records: u32 = std.bytes.load_u32_le(data, 107u64)
+    let legacy_returns: [u32; 5] = [
+        std.bytes.load_u32_le(data, 111u64),
+        std.bytes.load_u32_le(data, 115u64),
+        std.bytes.load_u32_le(data, 119u64),
+        std.bytes.load_u32_le(data, 123u64),
+        std.bytes.load_u32_le(data, 127u64),
+    ]
+
+    let transform: Transform = Transform {
+        scale_x: load_f64_le(data, 131u64),
+        scale_y: load_f64_le(data, 139u64),
+        scale_z: load_f64_le(data, 147u64),
+        offset_x: load_f64_le(data, 155u64),
+        offset_y: load_f64_le(data, 163u64),
+        offset_z: load_f64_le(data, 171u64),
+    }
+    transform.validate()?
+
+    // ASPRS wire order: max_x, min_x, max_y, min_y, max_z, min_z
+    let max_x: f64 = load_f64_le(data, 179u64)
+    let min_x: f64 = load_f64_le(data, 187u64)
+    let max_y: f64 = load_f64_le(data, 195u64)
+    let min_y: f64 = load_f64_le(data, 203u64)
+    let max_z: f64 = load_f64_le(data, 211u64)
+    let min_z: f64 = load_f64_le(data, 219u64)
+    let bounds: Bounds = Bounds { min_x, max_x, min_y, max_y, min_z, max_z }
+
+    let start_of_waveform_data: u64 = if version.supports_waveforms() {
+        std.bytes.load_u64_le(data, 227u64)
+    } else {
+        0u64
+    }
+
+    let start_of_first_evlr: u64 = 0u64
+    let number_of_evlrs: u32 = 0u32
+    let extended_number_of_point_records: u64 = 0u64
+    let extended_returns: [u64; 15] = [0u64; 15]
+
+    if version.supports_evlrs() {
+        start_of_first_evlr = std.bytes.load_u64_le(data, 235u64)
+        number_of_evlrs = std.bytes.load_u32_le(data, 243u64)
+        extended_number_of_point_records = std.bytes.load_u64_le(data, 247u64)
+        let r: u64 = 0u64
+        while r < 15u64 {
+            extended_returns[r] = std.bytes.load_u64_le(data, 255u64 + r * 8u64)
+            r += 1u64
+        }
+    }
+
+    let hdr: Header = Header {
+        file_source_id,
+        global_encoding,
+        guid,
+        version,
+        system_identifier,
+        generating_software,
+        creation_day_of_year,
+        creation_year,
+        header_size,
+        offset_to_point_data,
+        number_of_vlrs,
+        point_data_record_format: fmt_info.id,
+        point_data_record_length,
+        legacy_number_of_point_records,
+        legacy_number_of_points_by_return: legacy_returns,
+        transform,
+        bounds,
+        start_of_waveform_data,
+        start_of_first_evlr,
+        number_of_evlrs,
+        extended_number_of_point_records,
+        extended_number_of_points_by_return: extended_returns,
+    }
+
+    // Validate point data byte span fits within `data` without overflow.
+    let end_of_points: u64 = hdr.point_data_end()?
+    if end_of_points > n {
+        fail .PointDataOutOfBounds { needed: end_of_points, available: n }
+    }
+
+    // Validate EVLR start offset when LAS 1.4 declares EVLRs.
+    if hdr.has_evlrs() {
+        if hdr.start_of_first_evlr < end_of_points || hdr.start_of_first_evlr > n {
+            fail .InvalidEvlrOffset {
+                start_of_first_evlr: hdr.start_of_first_evlr,
+                end_of_points,
+            }
+        }
+    }
+
+    hdr
+}
+
+/// Write `h` into the prefix of `dst` (`dst.len() >= h.header_size`).
+pub fn Header.write_into(h: Header, mut dst: [u8]) fails { LasError } {
+    let min_hdr: u16 = h.version.min_header_size()
+    if !h.version.is_supported() {
+        fail .UnsupportedVersion { major: h.version.major, minor: h.version.minor }
+    }
+    if h.header_size < min_hdr {
+        fail .InvalidHeaderSize {
+            version_minor: h.version.minor,
+            size: h.header_size,
+            min_size: min_hdr,
+        }
+    }
+    if dst.len() < h.header_size.to_u64() {
+        fail .Truncated { needed: h.header_size.to_u64(), available: dst.len() }
+    }
+
+    dst[0u64] = 76u8
+    dst[1u64] = 65u8
+    dst[2u64] = 83u8
+    dst[3u64] = 70u8
+    std.bytes.store_u16_le_slice(mut dst, 4u64, h.file_source_id)
+    std.bytes.store_u16_le_slice(mut dst, 6u64, h.global_encoding.raw)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        dst[8u64 + i] = h.guid[i]
+        i += 1u64
+    }
+    dst[24u64] = h.version.major
+    dst[25u64] = h.version.minor
+    i = 0u64
+    while i < 32u64 {
+        dst[26u64 + i] = h.system_identifier[i]
+        dst[58u64 + i] = h.generating_software[i]
+        i += 1u64
+    }
+    std.bytes.store_u16_le_slice(mut dst, 90u64, h.creation_day_of_year)
+    std.bytes.store_u16_le_slice(mut dst, 92u64, h.creation_year)
+    std.bytes.store_u16_le_slice(mut dst, 94u64, h.header_size)
+    std.bytes.store_u32_le_slice(mut dst, 96u64, h.offset_to_point_data)
+    std.bytes.store_u32_le_slice(mut dst, 100u64, h.number_of_vlrs)
+    dst[104u64] = h.point_data_record_format
+    std.bytes.store_u16_le_slice(mut dst, 105u64, h.point_data_record_length)
+    std.bytes.store_u32_le_slice(mut dst, 107u64, h.legacy_number_of_point_records)
+    i = 0u64
+    while i < 5u64 {
+        std.bytes.store_u32_le_slice(mut dst, 111u64 + i * 4u64, h.legacy_number_of_points_by_return[i])
+        i += 1u64
+    }
+    store_f64_le_slice(mut dst, 131u64, h.transform.scale_x)
+    store_f64_le_slice(mut dst, 139u64, h.transform.scale_y)
+    store_f64_le_slice(mut dst, 147u64, h.transform.scale_z)
+    store_f64_le_slice(mut dst, 155u64, h.transform.offset_x)
+    store_f64_le_slice(mut dst, 163u64, h.transform.offset_y)
+    store_f64_le_slice(mut dst, 171u64, h.transform.offset_z)
+    store_f64_le_slice(mut dst, 179u64, h.bounds.max_x)
+    store_f64_le_slice(mut dst, 187u64, h.bounds.min_x)
+    store_f64_le_slice(mut dst, 195u64, h.bounds.max_y)
+    store_f64_le_slice(mut dst, 203u64, h.bounds.min_y)
+    store_f64_le_slice(mut dst, 211u64, h.bounds.max_z)
+    store_f64_le_slice(mut dst, 219u64, h.bounds.min_z)
+
+    if h.version.supports_waveforms() {
+        std.bytes.store_u64_le_slice(mut dst, 227u64, h.start_of_waveform_data)
+    }
+    if h.version.supports_evlrs() {
+        std.bytes.store_u64_le_slice(mut dst, 235u64, h.start_of_first_evlr)
+        std.bytes.store_u32_le_slice(mut dst, 243u64, h.number_of_evlrs)
+        std.bytes.store_u64_le_slice(mut dst, 247u64, h.extended_number_of_point_records)
+        i = 0u64
+        while i < 15u64 {
+            std.bytes.store_u64_le_slice(mut dst, 255u64 + i * 8u64, h.extended_number_of_points_by_return[i])
+            i += 1u64
+        }
+    }
+}

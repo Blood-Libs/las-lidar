@@ -1,0 +1,518 @@
+/// Unit tests and zero-allocation (`@budget(max_heap_allocs: 0)`) proofs for
+/// ASPRS LAS 1.0–1.4 Public Header Block parsing, strict error rejection,
+/// VLR/EVLR streaming iterators, GeoTIFF GeoKeyDirectoryTag (34735/34736/34737),
+/// and OGC WKT CRS (2112) decoding.
+namespace las_lidar
+
+priv fn make_raw_header_bytes(
+    minor: u8,
+    header_size: u16,
+    offset_to_points: u32,
+    num_vlrs: u32,
+    fmt: u8,
+    rec_len: u16,
+    legacy_count: u32,
+    ext_count: u64,
+) -> Vec<u8> {
+    let total: u64 = if offset_to_points.to_u64() >= header_size.to_u64() {
+        offset_to_points.to_u64()
+    } else {
+        header_size.to_u64()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    b.resize(total, 0u8)
+    let dst: [u8] = b.slice_mut(0u64, total)
+    dst[0u64] = 76u8
+    dst[1u64] = 65u8
+    dst[2u64] = 83u8
+    dst[3u64] = 70u8
+    dst[24u64] = 1u8
+    dst[25u64] = minor
+    std.bytes.store_u16_le_slice(mut dst, 94u64, header_size)
+    std.bytes.store_u32_le_slice(mut dst, 96u64, offset_to_points)
+    std.bytes.store_u32_le_slice(mut dst, 100u64, num_vlrs)
+    dst[104u64] = fmt
+    std.bytes.store_u16_le_slice(mut dst, 105u64, rec_len)
+    std.bytes.store_u32_le_slice(mut dst, 107u64, legacy_count)
+    store_f64_le_slice(mut dst, 131u64, 0.01f64)
+    store_f64_le_slice(mut dst, 139u64, 0.01f64)
+    store_f64_le_slice(mut dst, 147u64, 0.01f64)
+    if minor >= 4u8 && total >= 375u64 {
+        std.bytes.store_u64_le_slice(mut dst, 247u64, ext_count)
+    }
+    b.into_vec()
+}
+
+test "header_parse_las_1_0_1_1_1_2_1_3_1_4" {
+    let h10: Vec<u8> = make_raw_header_bytes(0u8, 227u16, 227u32, 0u32, 0u8, 20u16, 0u32, 0u64)
+    let p10: Header = Header.parse(h10.view_of())?
+    assert p10.version == Version.v1_0()
+    assert p10.header_size == 227u16
+    assert p10.number_of_point_records() == 0u64
+
+    let h11: Vec<u8> = make_raw_header_bytes(1u8, 227u16, 227u32, 0u32, 1u8, 28u16, 0u32, 0u64)
+    let p11: Header = Header.parse(h11.view_of())?
+    assert p11.version == Version.v1_1()
+    assert p11.point_data_record_format == 1u8
+    assert p11.point_data_record_length == 28u16
+
+    let h12: Vec<u8> = make_raw_header_bytes(2u8, 227u16, 227u32, 0u32, 3u8, 34u16, 0u32, 0u64)
+    let p12: Header = Header.parse(h12.view_of())?
+    assert p12.version == Version.v1_2()
+    assert p12.point_format_info()?.has_gps_time
+    assert p12.point_format_info()?.has_color
+    assert !p12.point_format_info()?.is_extended
+
+    let h13: Vec<u8> = make_raw_header_bytes(3u8, 235u16, 235u32, 0u32, 4u8, 57u16, 0u32, 0u64)
+    let p13: Header = Header.parse(h13.view_of())?
+    assert p13.version == Version.v1_3()
+    assert p13.header_size == 235u16
+    assert p13.version.supports_waveforms()
+    assert !p13.version.supports_evlrs()
+
+    let h14: Vec<u8> = make_raw_header_bytes(4u8, 375u16, 375u32, 0u32, 8u8, 38u16, 0u32, 0u64)
+    let p14: Header = Header.parse(h14.view_of())?
+    assert p14.version == Version.v1_4()
+    assert p14.header_size == 375u16
+    assert p14.version.supports_evlrs()
+    assert p14.version.supports_large_files()
+    assert p14.point_format_info()?.has_nir
+}
+
+test "header_global_encoding_flags_and_metadata" {
+    let enc: GlobalEncoding = GlobalEncoding.zero()
+        .with_gps_time_type(.AdjustedStandard)
+        .with_waveform_external(true)
+        .with_synthetic_return(true)
+        .with_wkt_crs(true)
+    assert enc.gps_time_type() == .AdjustedStandard
+    assert !enc.waveform_internal()
+    assert enc.waveform_external()
+    assert enc.synthetic_return_numbers()
+    assert enc.wkt_crs()
+    assert enc.raw == (1u16 | 4u16 | 8u16 | 16u16)
+
+    let cfg: LasWriterConfig = LasWriterConfig.v1_4(6u8, Transform.uniform(0.0078125f64, 512.0f64, 1024.0f64, 64.0f64))
+    cfg.file_source_id = 777u16
+    cfg.global_encoding = enc
+    cfg.guid = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    cfg.set_system_identifier("RIEGL VQ-1560 II-S")?
+    cfg.set_generating_software("las_lidar 0.1.0")?
+    cfg.creation_day_of_year = 365u16
+    cfg.creation_year = 2026u16
+    cfg.start_of_waveform_data = 0u64
+
+    let w: LasWriter = LasWriter.new(move cfg)?
+    let bytes: Vec<u8> = w.finish()?
+    let hdr: Header = Header.parse(bytes.view_of())?
+    assert hdr.file_source_id == 777u16
+    assert hdr.global_encoding == enc
+    assert hdr.guid[0u64] == 1u8 && hdr.guid[15u64] == 16u8
+    assert std.bytes.eq(trim_nul_slice(hdr.system_identifier), "RIEGL VQ-1560 II-S")
+    assert std.bytes.eq(trim_nul_slice(hdr.generating_software), "las_lidar 0.1.0")
+    assert hdr.creation_day_of_year == 365u16
+    assert hdr.creation_year == 2026u16
+}
+
+test "header_rejects_invalid_magic_and_truncation" {
+    let empty: [u8; 0] = []
+    let r0: Result<Header, LasError> = try { Header.parse(empty)? }
+    assert r0 is .Err(.Truncated { .. })
+
+    let bad_magic: Vec<u8> = make_raw_header_bytes(2u8, 227u16, 227u32, 0u32, 0u8, 20u16, 0u32, 0u64)
+    bad_magic[3u64] = 90u8 // "LASZ"
+    assert !is_las_magic(bad_magic.view_of())
+    let r1: Result<Header, LasError> = try { Header.parse(bad_magic.view_of())? }
+    assert r1 is .Err(.InvalidMagic { b0: 76u8, b1: 65u8, b2: 83u8, b3: 90u8 })
+
+    let short_buf: Vec<u8> = make_raw_header_bytes(4u8, 375u16, 375u32, 0u32, 6u8, 30u16, 0u32, 0u64)
+    let r2: Result<Header, LasError> = try { Header.parse(short_buf.view_of()[0u64..300u64])? }
+    assert r2 is .Err(.Truncated { needed: 375u64, available: 300u64 })
+}
+
+test "header_rejects_compressed_laz_and_invalid_formats" {
+    // Format ID >= 128 indicates LASzip compression
+    let laz_formats: [u8; 5] = [128u8, 131u8, 134u8, 136u8, 255u8]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let f: u8 = laz_formats[i]
+        let raw: Vec<u8> = make_raw_header_bytes(4u8, 375u16, 375u32, 0u32, f, 40u16, 0u32, 0u64)
+        let res: Result<Header, LasError> = try { Header.parse(raw.view_of())? }
+        assert res is .Err(.CompressedLazUnsupported { .. })
+        i += 1u64
+    }
+
+    // Format ID 11..=127 is invalid uncompressed
+    let bad: Vec<u8> = make_raw_header_bytes(4u8, 375u16, 375u32, 0u32, 11u8, 64u16, 0u32, 0u64)
+    let res_bad: Result<Header, LasError> = try { Header.parse(bad.view_of())? }
+    assert res_bad is .Err(.InvalidPointFormat { format: 11u8 })
+}
+
+test "header_rejects_short_record_length_for_all_11_formats" {
+    let mins: [u16; 11] = [20u16, 28u16, 26u16, 34u16, 57u16, 63u16, 30u16, 36u16, 38u16, 59u16, 67u16]
+    let fmt: u8 = 0u8
+    while fmt <= 10u8 {
+        let min_len: u16 = mins[fmt.to_u64()]
+        assert point_format_min_length(fmt)? == min_len
+
+        let bad: Vec<u8> = make_raw_header_bytes(4u8, 375u16, 375u32, 0u32, fmt, min_len - 1u16, 0u32, 0u64)
+        let res: Result<Header, LasError> = try { Header.parse(bad.view_of())? }
+        assert res is .Err(.PointRecordLengthTooSmall { .. })
+
+        let ok_raw: Vec<u8> = make_raw_header_bytes(4u8, 375u16, 375u32, 0u32, fmt, min_len + 4u16, 0u32, 0u64)
+        let hdr: Header = Header.parse(ok_raw.view_of())?
+        assert hdr.extra_bytes_len()? == 4u16
+        fmt += 1u8
+    }
+}
+
+test "header_rejects_bad_version_sizes_offsets_scales_and_point_overflow" {
+    // Unsupported version 1.5
+    let v15: Vec<u8> = make_raw_header_bytes(5u8, 375u16, 375u32, 0u32, 0u8, 20u16, 0u32, 0u64)
+    let r_v15: Result<Header, LasError> = try { Header.parse(v15.view_of())? }
+    assert r_v15 is .Err(.UnsupportedVersion { major: 1u8, minor: 5u8 })
+
+    // Header size too small for LAS 1.4 (227 < 375)
+    let small_hdr: Vec<u8> = make_raw_header_bytes(4u8, 227u16, 375u32, 0u32, 6u8, 30u16, 0u32, 0u64)
+    let r_sh: Result<Header, LasError> = try { Header.parse(small_hdr.view_of())? }
+    assert r_sh is .Err(.InvalidHeaderSize { version_minor: 4u8, size: 227u16, min_size: 375u16 })
+
+    // offset_to_point_data < header_size
+    let bad_off: Vec<u8> = make_raw_header_bytes(2u8, 227u16, 200u32, 0u32, 0u8, 20u16, 0u32, 0u64)
+    let r_off: Result<Header, LasError> = try { Header.parse(bad_off.view_of())? }
+    assert r_off is .Err(.InvalidOffsetToPointData { .. })
+
+    // Zero scale factor
+    let zscale: Vec<u8> = make_raw_header_bytes(2u8, 227u16, 227u32, 0u32, 0u8, 20u16, 0u32, 0u64)
+    let sslice: [u8] = zscale.slice_mut(131u64, 139u64)
+    store_f64_le_slice(mut sslice, 0u64, 0.0f64)
+    let r_zs: Result<Header, LasError> = try { Header.parse(zscale.view_of())? }
+    assert r_zs is .Err(.InvalidScaleFactor)
+
+    // Truncated point section
+    let trunc_pts: Vec<u8> = make_raw_header_bytes(2u8, 227u16, 227u32, 0u32, 0u8, 20u16, 10u32, 0u64)
+    let r_tp: Result<Header, LasError> = try { Header.parse(trunc_pts.view_of())? }
+    assert r_tp is .Err(.PointDataOutOfBounds { needed: 427u64, available: 227u64 })
+
+    // u64 multiplication overflow in point count * record_len
+    let ovf: Vec<u8> = make_raw_header_bytes(4u8, 375u16, 375u32, 0u32, 6u8, 30u16, 0u32, std.u64.MAX)
+    let r_ovf: Result<Header, LasError> = try { Header.parse(ovf.view_of())? }
+    assert r_ovf is .Err(.IntegerOverflow)
+}
+
+test "vlr_and_evlr_iteration_with_wkt_crs" {
+    let cfg: LasWriterConfig = LasWriterConfig.v1_4(6u8, Transform.default())
+    let w: LasWriter = LasWriter.new(move cfg)?
+    w.add_vlr("LASF_Spec", 4u16, "Extra Bytes Spec", [1u8, 2u8, 3u8, 4u8])?
+    let wkt: str = "PROJCS[\"WGS 84 / UTM zone 10N\",AUTHORITY[\"EPSG\",\"32610\"]]"
+    w.add_wkt_crs_vlr(wkt)?
+
+    let p: Point = Point.xyz(10.0f64, 20.0f64, 30.0f64)
+    p.gps_time = .Some(1000.0f64)
+    w.write_point(p)?
+
+    w.add_evlr("BloodLiDAR", 9001u16, "Flight Trajectory Metadata", [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])?
+    w.add_evlr("BloodLiDAR", 9002u16, "Second EVLR Record", "tile-summary-ok")?
+
+    let file: Vec<u8> = w.finish()?
+    let hdr: Header = Header.parse(file.view_of())?
+    assert hdr.number_of_vlrs == 2u32
+    assert hdr.number_of_evlrs == 2u32
+    assert hdr.global_encoding.wkt_crs()
+    assert hdr.has_evlrs()
+
+    let vit: VlrIter = hdr.vlrs(file.view_of())
+    assert vit.len() == 2u32
+    let .Some(v0) = vit.next()? else { assert false; return }
+    assert std.bytes.eq(v0.user_id_trimmed(), "LASF_Spec")
+    assert v0.record_id == 4u16
+    assert std.bytes.eq(v0.description_trimmed(), "Extra Bytes Spec")
+    assert std.bytes.eq(v0.data, [1u8, 2u8, 3u8, 4u8])
+    assert !v0.is_crs()
+
+    let .Some(v1) = vit.next()? else { assert false; return }
+    assert v1.is_wkt_crs()
+    assert v1.is_crs()
+    assert std.bytes.eq(v1.wkt_crs_bytes(), wkt)
+    assert (vit.next()?) is .None
+
+    let .Some(found_wkt) = find_wkt_crs(hdr, file.view_of())? else { assert false; return }
+    assert std.bytes.eq(found_wkt, wkt)
+
+    let eit: EvlrIter = hdr.evlrs(file.view_of())
+    assert eit.len() == 2u32
+    let .Some(e0) = eit.next()? else { assert false; return }
+    assert std.bytes.eq(e0.user_id_trimmed(), "BloodLiDAR")
+    assert e0.record_id == 9001u16
+    assert e0.record_length == 4u64
+    assert std.bytes.eq(e0.data, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+
+    let .Some(e1) = eit.next()? else { assert false; return }
+    assert e1.record_id == 9002u16
+    assert std.bytes.eq(e1.data, "tile-summary-ok")
+    assert (eit.next()?) is .None
+}
+
+test "geotiff_crs_directory_double_and_ascii_params" {
+    // Build GeoKeyDirectoryTag (34735): header(1, 1, 0, 5 keys)
+    let dir: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    dir.push_u16_le(1u16) // version
+    dir.push_u16_le(1u16) // key_revision
+    dir.push_u16_le(0u16) // minor_revision
+    dir.push_u16_le(5u16) // number_of_keys
+    // Key 1: GTModelTypeGeoKey (1024) = 1 (Projected)
+    dir.push_u16_le(GEOKEY_GT_MODEL_TYPE)
+    dir.push_u16_le(0u16)
+    dir.push_u16_le(1u16)
+    dir.push_u16_le(1u16)
+    // Key 2: ProjectedCSTypeGeoKey (3072) = 25832 (ETRS89 / UTM 32N)
+    dir.push_u16_le(GEOKEY_PROJECTED_CRS)
+    dir.push_u16_le(0u16)
+    dir.push_u16_le(1u16)
+    dir.push_u16_le(25832u16)
+    // Key 3: VerticalCSTypeGeoKey (4096) = 5941 (NN2000 height)
+    dir.push_u16_le(GEOKEY_VERTICAL_CRS)
+    dir.push_u16_le(0u16)
+    dir.push_u16_le(1u16)
+    dir.push_u16_le(5941u16)
+    // Key 4: GTCitationGeoKey (1026) in ASCII params (34737), count 16, offset 0
+    dir.push_u16_le(1026u16)
+    dir.push_u16_le(RECORD_ID_GEOTIFF_ASCII_PARAMS)
+    dir.push_u16_le(16u16)
+    dir.push_u16_le(0u16)
+    // Key 5: GeogSemiMajorAxisGeoKey (2057) in Double params (34736), count 1, index 0
+    dir.push_u16_le(2057u16)
+    dir.push_u16_le(RECORD_ID_GEOTIFF_DOUBLE_PARAMS)
+    dir.push_u16_le(1u16)
+    dir.push_u16_le(0u16)
+
+    let dbl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    push_f64_le(mut dbl, 6378137.0f64)
+    let ascii: str = "ETRS89 / UTM32N|"
+
+    let cfg: LasWriterConfig = LasWriterConfig.v1_2(3u8, Transform.default())
+    let w: LasWriter = LasWriter.new(move cfg)?
+    w.add_vlr("LASF_Projection", RECORD_ID_GEOTIFF_DIRECTORY, "GeoTIFF GeoKeyDirectoryTag", dir.view_of())?
+    w.add_vlr("LASF_Projection", RECORD_ID_GEOTIFF_DOUBLE_PARAMS, "GeoTIFF GeoDoubleParamsTag", dbl.view_of())?
+    w.add_vlr("LASF_Projection", RECORD_ID_GEOTIFF_ASCII_PARAMS, "GeoTIFF GeoAsciiParamsTag", ascii)?
+    let file: Vec<u8> = w.finish()?
+
+    let hdr: Header = Header.parse(file.view_of())?
+    let .Some(git) = find_geotiff_directory(hdr, file.view_of())? else { assert false; return }
+    assert git.header.version == 1u16
+    assert git.header.number_of_keys == 5u16
+    assert geotiff_model_type(dir.view_of())? == .Some(1u16)
+    assert geotiff_projected_crs(dir.view_of())? == .Some(25832u16)
+    assert geotiff_vertical_crs(dir.view_of())? == .Some(5941u16)
+    assert geotiff_geographic_crs(dir.view_of())? == .None
+
+    let seen: u64 = 0u64
+    loop {
+        let .Some(e) = git.next() else { break }
+        let val: GeoKeyValue = resolve_geokey_value(e, dbl.view_of(), ascii)?
+        if e.key_id == 1026u16 {
+            let .Ascii(txt) = val else { assert false; return }
+            assert std.bytes.eq(txt, "ETRS89 / UTM32N")
+        } else if e.key_id == 2057u16 {
+            let .DoubleSpan { start_index, count } = val else { assert false; return }
+            assert count == 1u16
+            let axis: f64 = read_geotiff_double(dbl.view_of(), start_index, 0u16)?
+            assert axis == 6378137.0f64
+        }
+        seen += 1u64
+    }
+    assert seen == 5u64
+
+    // Reject bad GeoTIFF header version
+    let bad_dir: [u8; 8] = [2u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r_bad: Result<GeoKeyIter, LasError> = try { GeoKeyIter.parse(bad_dir)? }
+    assert r_bad is .Err(.InvalidGeoTiffHeader { .. })
+}
+
+test "vlr_and_evlr_reject_truncated_bounds" {
+    // VLR claims 100 bytes payload, but offset_to_point_data only allows 54 + 10 bytes
+    let raw: Vec<u8> = make_raw_header_bytes(2u8, 227u16, 227u32 + 64u32, 1u32, 0u8, 20u16, 0u32, 0u64)
+    let vlr_len_slice: [u8] = raw.slice_mut(227u64 + 20u64, 227u64 + 22u64)
+    std.bytes.store_u16_le_slice(mut vlr_len_slice, 0u64, 100u16)
+    let hdr: Header = Header.parse(raw.view_of())?
+    let vit: VlrIter = hdr.vlrs(raw.view_of())
+    let res: Result<Option<VlrView>, LasError> = try { vit.next()? }
+    assert res is .Err(.VlrOutOfBounds { .. })
+
+    // EVLR offset before end_of_points rejected by Header.parse
+    let raw14: Vec<u8> = make_raw_header_bytes(4u8, 375u16, 375u32, 0u32, 6u8, 30u16, 0u32, 0u64)
+    let ev_slice: [u8] = raw14.slice_mut(235u64, 247u64)
+    std.bytes.store_u64_le_slice(mut ev_slice, 0u64, 100u64) // < 375
+    std.bytes.store_u32_le_slice(mut ev_slice, 8u64, 1u32)
+    let res14: Result<Header, LasError> = try { Header.parse(raw14.view_of())? }
+    assert res14 is .Err(.InvalidEvlrOffset { .. })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_vlr_evlr_crs_kernel(data: [u8]) -> u64 fails { LasError } {
+    let hdr: Header = Header.parse(data)?
+    let acc: u64 = hdr.header_size.to_u64() + hdr.number_of_vlrs.to_u64()
+    let vit: VlrIter = hdr.vlrs(data)
+    loop {
+        let .Some(v) = vit.next()? else { break }
+        acc = acc + v.record_id.to_u64() + v.data.len()
+        if v.is_geotiff_directory() {
+            let git: GeoKeyIter = GeoKeyIter.parse(v.data)?
+            loop {
+                let .Some(k) = git.next() else { break }
+                acc = acc + k.key_id.to_u64() + k.value_offset.to_u64()
+            }
+        }
+    }
+    let eit: EvlrIter = hdr.evlrs(data)
+    loop {
+        let .Some(ev) = eit.next()? else { break }
+        acc = acc + ev.record_id.to_u64() + ev.data.len()
+    }
+    if find_wkt_crs(hdr, data)? is .Some(wkt) {
+        acc = acc + wkt.len()
+    }
+    acc
+}
+
+test "zero_alloc_proof_header_vlr_evlr_geotiff_and_wkt" {
+    let dir: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    dir.push_u16_le(1u16)
+    dir.push_u16_le(1u16)
+    dir.push_u16_le(1u16)
+    dir.push_u16_le(1u16)
+    dir.push_u16_le(GEOKEY_PROJECTED_CRS)
+    dir.push_u16_le(0u16)
+    dir.push_u16_le(1u16)
+    dir.push_u16_le(32610u16)
+
+    let cfg: LasWriterConfig = LasWriterConfig.v1_4(8u8, Transform.uniform(0.0078125f64, 512.0f64, 512.0f64, 0.0f64))
+    let w: LasWriter = LasWriter.new(move cfg)?
+    w.add_vlr("LASF_Projection", RECORD_ID_GEOTIFF_DIRECTORY, "GeoTIFF", dir.view_of())?
+    w.add_wkt_crs_vlr("GEOGCS[\"WGS 84\"]")?
+    let p: Point = Point.xyz(512.5f64, 513.0f64, 10.25f64)
+    p.gps_time = .Some(128.0f64)
+    p.color = .Some(Color.new(100u16, 200u16, 300u16))
+    p.nir = .Some(4096u16)
+    w.write_point(p)?
+    w.add_evlr("CustomApp", 500u16, "Payload", [10u8, 20u8, 30u8])?
+    let file: Vec<u8> = w.finish()?
+
+    // Strictly 0 heap allocations across Header.parse, VlrIter, EvlrIter, GeoKeyIter, find_wkt_crs!
+    let acc: u64 = zero_alloc_vlr_evlr_crs_kernel(file.view_of())?
+    assert acc > 35000u64
+}
+
+test "header_padding_and_vlr_padding_handled_cleanly" {
+    // LAS 1.2 header extended with 16 extra header padding bytes (243B) + 1 VLR (54 + 4 = 58B)
+    // + 12 VLR padding bytes -> offset_to_point_data = 243 + 58 + 12 = 313
+    let raw: Vec<u8> = make_raw_header_bytes(2u8, 243u16, 313u32, 1u32, 0u8, 20u16, 0u32, 0u64)
+    let vlr_off: u64 = 243u64
+    let v_slice: [u8] = raw.slice_mut(vlr_off, vlr_off + 58u64)
+    v_slice[2u64] = 80u8 // 'P'
+    v_slice[3u64] = 65u8 // 'A'
+    v_slice[4u64] = 68u8 // 'D'
+    std.bytes.store_u16_le_slice(mut v_slice, 18u64, 42u16)
+    std.bytes.store_u16_le_slice(mut v_slice, 20u64, 4u16)
+    v_slice[54u64] = 0x11u8
+    v_slice[55u64] = 0x22u8
+    v_slice[56u64] = 0x33u8
+    v_slice[57u64] = 0x44u8
+
+    let hdr: Header = Header.parse(raw.view_of())?
+    assert hdr.header_size == 243u16
+    assert hdr.offset_to_point_data == 313u32
+    let vit: VlrIter = hdr.vlrs(raw.view_of())
+    let .Some(v) = vit.next()? else { assert false; return }
+    assert std.bytes.eq(v.user_id_trimmed(), "PAD")
+    assert v.record_id == 42u16
+    assert std.bytes.eq(v.data, [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+    assert (vit.next()?) is .None
+}
+
+test "wkt_crs_stored_in_las_1_4_evlr_and_case_insensitive_user_id" {
+    let cfg: LasWriterConfig = LasWriterConfig.v1_4(6u8, Transform.default())
+    let w: LasWriter = LasWriter.new(move cfg)?
+    let p: Point = Point.xyz(1.0f64, 2.0f64, 3.0f64)
+    p.gps_time = .Some(0.0f64)
+    w.write_point(p)?
+    let wkt: str = "COMPD_CS[\"NAD83 / Oregon GIC Lambert\"]"
+    w.add_evlr("lasf_projection", RECORD_ID_WKT_CRS, "WKT in EVLR", wkt)?
+    let file: Vec<u8> = w.finish()?
+
+    let hdr: Header = Header.parse(file.view_of())?
+    let .Some(found) = find_wkt_crs(hdr, file.view_of())? else { assert false; return }
+    assert std.bytes.eq(found, wkt)
+}
+
+test "geotiff_error_paths_truncated_location_and_oob" {
+    // Truncated directory claiming 2 keys in only 12 bytes
+    let trunc: [u8; 12] = [1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r_tr: Result<GeoKeyIter, LasError> = try { GeoKeyIter.parse(trunc)? }
+    assert r_tr is .Err(.GeoTiffTruncated { needed: 24u64, available: 12u64 })
+
+    // Invalid TIFF tag location (9999)
+    let bad_loc: GeoKeyEntry = GeoKeyEntry {
+        key_id: 1026u16,
+        tiff_tag_location: 9999u16,
+        count: 1u16,
+        value_offset: 0u16,
+    }
+    let r_loc: Result<GeoKeyValue, LasError> = try { resolve_geokey_value(bad_loc, [], [])? }
+    assert r_loc is .Err(.GeoTiffInvalidLocation { key_id: 1026u16, location: 9999u16 })
+
+    // Double params out of bounds
+    let oob_dbl: GeoKeyEntry = GeoKeyEntry {
+        key_id: 2057u16,
+        tiff_tag_location: RECORD_ID_GEOTIFF_DOUBLE_PARAMS,
+        count: 2u16,
+        value_offset: 0u16,
+    }
+    let r_dbl: Result<GeoKeyValue, LasError> = try { resolve_geokey_value(oob_dbl, [0u8; 8], [])? }
+    assert r_dbl is .Err(.GeoTiffOutOfBounds { .. })
+
+    // ASCII params out of bounds
+    let oob_asc: GeoKeyEntry = GeoKeyEntry {
+        key_id: 1026u16,
+        tiff_tag_location: RECORD_ID_GEOTIFF_ASCII_PARAMS,
+        count: 10u16,
+        value_offset: 5u16,
+    }
+    let r_asc: Result<GeoKeyValue, LasError> = try { resolve_geokey_value(oob_asc, [], "short")? }
+    assert r_asc is .Err(.GeoTiffOutOfBounds { .. })
+}
+
+test "las_1_3_waveform_offset_and_las_1_4_return_15_counters" {
+    // LAS 1.3 with non-zero start_of_waveform_data
+    let cfg13: LasWriterConfig = LasWriterConfig.with_version(Version.v1_3(), 4u8, Transform.default())
+    cfg13.start_of_waveform_data = 1024u64
+    let w13: LasWriter = LasWriter.new(move cfg13)?
+    let f13: Vec<u8> = w13.finish()?
+    let h13: Header = Header.parse(f13.view_of())?
+    assert h13.version == Version.v1_3()
+    assert h13.header_size == 235u16
+    assert h13.start_of_waveform_data == 1024u64
+
+    // LAS 1.4 with returns 1..=15 populated
+    let cfg14: LasWriterConfig = LasWriterConfig.v1_4(6u8, Transform.default())
+    let w14: LasWriter = LasWriter.new(move cfg14)?
+    let r: u8 = 1u8
+    while r <= 15u8 {
+        let p: Point = Point.xyz(r.to_f64(), 0.0f64, 0.0f64)
+        p.return_number = r
+        p.number_of_returns = 15u8
+        p.gps_time = .Some(r.to_f64())
+        w14.write_point(p)?
+        r += 1u8
+    }
+    let f14: Vec<u8> = w14.finish()?
+    let h14: Header = Header.parse(f14.view_of())?
+    assert h14.number_of_point_records() == 15u64
+    r = 1u8
+    while r <= 15u8 {
+        assert h14.number_of_points_by_return(r) == 1u64
+        r += 1u8
+    }
+    assert h14.number_of_points_by_return(0u8) == 0u64
+    assert h14.number_of_points_by_return(16u8) == 0u64
+}

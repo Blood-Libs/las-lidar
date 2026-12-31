@@ -1,0 +1,582 @@
+/// Canonical single-pass ASPRS LAS 1.0–1.4 writer (`LasWriter`) over `std.bytes.Bytes`.
+///
+/// Automatically maintains `bounds`, `number_of_point_records` (legacy + LAS 1.4 64-bit),
+/// `number_of_points_by_return` (legacy 5 + LAS 1.4 15), `offset_to_point_data`,
+/// `number_of_vlrs`, `start_of_first_evlr`, and `number_of_evlrs`, then backpatches the
+/// Public Header Block in place upon `finish` for exact round-trip parity.
+namespace las_lidar
+
+/// Configuration for creating a `LasWriter`.
+@derive(Eq)
+pub struct LasWriterConfig {
+    pub version: Version
+    pub point_format: u8
+    pub extra_bytes_len: u16
+    pub transform: Transform
+    pub file_source_id: u16
+    pub global_encoding: GlobalEncoding
+    pub guid: [u8; 16]
+    pub system_identifier: [u8; 32]
+    pub generating_software: [u8; 32]
+    pub creation_day_of_year: u16
+    pub creation_year: u16
+    pub start_of_waveform_data: u64
+}
+
+/// Default `LasWriterConfig` for LAS 1.2 with the given `point_format` (`0..=3`) and `transform`.
+pub fn LasWriterConfig.v1_2(point_format: u8, transform: Transform) -> LasWriterConfig {
+    LasWriterConfig {
+        version: Version.v1_2(),
+        point_format,
+        extra_bytes_len: 0u16,
+        transform,
+        file_source_id: 0u16,
+        global_encoding: GlobalEncoding.zero(),
+        guid: [0u8; 16],
+        system_identifier: [0u8; 32],
+        generating_software: [0u8; 32],
+        creation_day_of_year: 0u16,
+        creation_year: 0u16,
+        start_of_waveform_data: 0u64,
+    }
+}
+
+/// Default `LasWriterConfig` for LAS 1.4 with the given `point_format` (`0..=10`) and `transform`.
+pub fn LasWriterConfig.v1_4(point_format: u8, transform: Transform) -> LasWriterConfig {
+    let enc: GlobalEncoding = if point_format >= 6u8 {
+        GlobalEncoding.from_raw(GLOBAL_ENC_WKT_CRS)
+    } else {
+        GlobalEncoding.zero()
+    }
+    LasWriterConfig {
+        version: Version.v1_4(),
+        point_format,
+        extra_bytes_len: 0u16,
+        transform,
+        file_source_id: 0u16,
+        global_encoding: enc,
+        guid: [0u8; 16],
+        system_identifier: [0u8; 32],
+        generating_software: [0u8; 32],
+        creation_day_of_year: 0u16,
+        creation_year: 0u16,
+        start_of_waveform_data: 0u64,
+    }
+}
+
+/// Construct a `LasWriterConfig` for any supported LAS version `1.0..=1.4`.
+pub fn LasWriterConfig.with_version(
+    version: Version,
+    point_format: u8,
+    transform: Transform,
+) -> LasWriterConfig {
+    LasWriterConfig {
+        version,
+        point_format,
+        extra_bytes_len: 0u16,
+        transform,
+        file_source_id: 0u16,
+        global_encoding: GlobalEncoding.zero(),
+        guid: [0u8; 16],
+        system_identifier: [0u8; 32],
+        generating_software: [0u8; 32],
+        creation_day_of_year: 0u16,
+        creation_year: 0u16,
+        start_of_waveform_data: 0u64,
+    }
+}
+
+/// Set `system_identifier` from an ASCII byte slice (`<= 32` bytes).
+pub fn LasWriterConfig.set_system_identifier(
+    mut cfg: LasWriterConfig,
+    id: [u8],
+) fails { LasError } {
+    cfg.system_identifier = copy_fixed_32(id)?
+}
+
+/// Set `generating_software` from an ASCII byte slice (`<= 32` bytes).
+pub fn LasWriterConfig.set_generating_software(
+    mut cfg: LasWriterConfig,
+    sw: [u8],
+) fails { LasError } {
+    cfg.generating_software = copy_fixed_32(sw)?
+}
+
+@derive(Copy, Eq, Show)
+priv enum WriterPhase {
+    Vlrs
+    Points
+    Evlrs
+}
+
+/// Single-pass canonical LAS 1.0–1.4 file writer backed by `std.bytes.Bytes`.
+pub struct LasWriter {
+    priv buf: std.bytes.Bytes
+    priv cfg: LasWriterConfig
+    priv fmt_info: PointFormatInfo
+    priv record_len: u16
+    priv header_size: u16
+    priv phase: WriterPhase
+    priv vlr_count: u32
+    priv evlr_count: u32
+    priv offset_to_point_data: u32
+    priv start_of_first_evlr: u64
+    priv point_count: u64
+    priv points_by_return: [u64; 15]
+    priv bounds: Bounds
+}
+
+/// Create a new `LasWriter` validating `cfg` and reserving the Public Header Block.
+pub fn LasWriter.new(move cfg: LasWriterConfig) -> LasWriter fails { LasError } {
+    LasWriter.with_capacity(move cfg, 1024u64)?
+}
+
+/// Create a new `LasWriter` preallocating `cap` bytes in its `std.bytes.Bytes` buffer.
+pub fn LasWriter.with_capacity(move cfg: LasWriterConfig, cap: u64) -> LasWriter fails { LasError } {
+    if !cfg.version.is_supported() {
+        fail .UnsupportedVersion { major: cfg.version.major, minor: cfg.version.minor }
+    }
+    let fmt_info: PointFormatInfo = PointFormatInfo.from_raw(cfg.point_format)?
+    if !cfg.version.supports_point_format(fmt_info.id) {
+        fail .InvalidPointFormat { format: fmt_info.id }
+    }
+    cfg.transform.validate()?
+
+    let rec_len_u64: u64 = fmt_info.min_length.to_u64() + cfg.extra_bytes_len.to_u64()
+    if rec_len_u64 > std.u16.MAX.to_u64() {
+        fail .IntegerOverflow
+    }
+    let header_size: u16 = cfg.version.min_header_size()
+    let actual_cap: u64 = if cap < header_size.to_u64() { header_size.to_u64() } else { cap }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(actual_cap)
+    buf.resize(header_size.to_u64(), 0u8)
+
+    LasWriter {
+        buf,
+        cfg: move cfg,
+        fmt_info,
+        record_len: rec_len_u64.to_u16(),
+        header_size,
+        phase: .Vlrs,
+        vlr_count: 0u32,
+        evlr_count: 0u32,
+        offset_to_point_data: header_size.to_u32(),
+        start_of_first_evlr: 0u64,
+        point_count: 0u64,
+        points_by_return: [0u64; 15],
+        bounds: Bounds.empty(),
+    }
+}
+
+/// Number of point records written so far.
+@inline(always)
+pub fn LasWriter.point_count(w: LasWriter) -> u64 {
+    w.point_count
+}
+
+/// Number of VLRs written so far.
+@inline(always)
+pub fn LasWriter.vlr_count(w: LasWriter) -> u32 {
+    w.vlr_count
+}
+
+/// Number of EVLRs written so far.
+@inline(always)
+pub fn LasWriter.evlr_count(w: LasWriter) -> u32 {
+    w.evlr_count
+}
+
+/// Current running 3D bounding box (empty if `point_count == 0`).
+@inline(always)
+pub fn LasWriter.bounds(w: LasWriter) -> Bounds {
+    w.bounds
+}
+
+/// Append a Variable Length Record (54B header + `data`, max payload `65535` bytes).
+/// Must be called before writing points or EVLRs.
+pub fn LasWriter.add_vlr(
+    mut w: LasWriter,
+    user_id: [u8],
+    record_id: u16,
+    description: [u8],
+    data: [u8],
+) fails { LasError } {
+    if !(w.phase is .Vlrs) {
+        fail .InvalidWriterState
+    }
+    if data.len() > std.u16.MAX.to_u64() {
+        fail .VlrPayloadTooLarge { len: data.len() }
+    }
+    let uid: [u8; 16] = copy_fixed_16(user_id)?
+    let desc: [u8; 32] = copy_fixed_32(description)?
+    let new_end: u64 = checked_add_u64(w.buf.len(), VLR_HEADER_LEN + data.len())?
+    if new_end > std.u32.MAX.to_u64() {
+        fail .IntegerOverflow
+    }
+
+    w.buf.push_u16_le(0u16)
+    w.buf.push_bytes(uid)
+    w.buf.push_u16_le(record_id)
+    w.buf.push_u16_le(data.len().to_u16())
+    w.buf.push_bytes(desc)
+    w.buf.push_bytes(data)
+
+    w.vlr_count += 1u32
+    w.offset_to_point_data = w.buf.len().to_u32()
+}
+
+/// Append an OGC WKT CRS VLR (`"LASF_Projection"`, record ID `2112`) and set the
+/// Global Encoding WKT CRS bit (requires LAS 1.4). Automatically appends a trailing
+/// NUL byte if `wkt` is not already NUL-terminated.
+pub fn LasWriter.add_wkt_crs_vlr(mut w: LasWriter, wkt: [u8]) fails { LasError } {
+    if !w.cfg.version.supports_evlrs() {
+        fail .UnsupportedFeatureForVersion { version_minor: w.cfg.version.minor }
+    }
+    let needs_nul: bool = wkt.len() == 0u64 || wkt[wkt.len() - 1u64] != 0u8
+    let payload_len: u64 = wkt.len() + if needs_nul { 1u64 } else { 0u64 }
+    if payload_len > std.u16.MAX.to_u64() {
+        fail .VlrPayloadTooLarge { len: payload_len }
+    }
+    if !(w.phase is .Vlrs) {
+        fail .InvalidWriterState
+    }
+    let uid: [u8; 16] = copy_fixed_16("LASF_Projection")?
+    let desc: [u8; 32] = copy_fixed_32("OGC Coordinate System WKT")?
+
+    w.buf.push_u16_le(0u16)
+    w.buf.push_bytes(uid)
+    w.buf.push_u16_le(RECORD_ID_WKT_CRS)
+    w.buf.push_u16_le(payload_len.to_u16())
+    w.buf.push_bytes(desc)
+    w.buf.push_bytes(wkt)
+    if needs_nul {
+        w.buf.push_byte(0u8)
+    }
+
+    w.cfg.global_encoding = GlobalEncoding.from_raw(w.cfg.global_encoding.raw | GLOBAL_ENC_WKT_CRS)
+    w.vlr_count += 1u32
+    w.offset_to_point_data = w.buf.len().to_u32()
+}
+
+/// Append a LAS 1.4 Extended Variable Length Record (60B header + `data`) after point data.
+pub fn LasWriter.add_evlr(
+    mut w: LasWriter,
+    user_id: [u8],
+    record_id: u16,
+    description: [u8],
+    data: [u8],
+) fails { LasError } {
+    if !w.cfg.version.supports_evlrs() {
+        fail .UnsupportedFeatureForVersion { version_minor: w.cfg.version.minor }
+    }
+    let uid: [u8; 16] = copy_fixed_16(user_id)?
+    let desc: [u8; 32] = copy_fixed_32(description)?
+
+    if w.phase is .Vlrs {
+        if w.buf.len() > std.u32.MAX.to_u64() {
+            fail .IntegerOverflow
+        }
+        w.offset_to_point_data = w.buf.len().to_u32()
+        w.start_of_first_evlr = w.buf.len()
+        w.phase = .Evlrs
+    } else if w.phase is .Points {
+        w.start_of_first_evlr = w.buf.len()
+        w.phase = .Evlrs
+    }
+
+    w.buf.push_u16_le(0u16)
+    w.buf.push_bytes(uid)
+    w.buf.push_u16_le(record_id)
+    w.buf.push_u64_le(data.len())
+    w.buf.push_bytes(desc)
+    w.buf.push_bytes(data)
+    w.evlr_count += 1u32
+}
+
+priv fn push_waveform(mut out: std.bytes.Bytes, wf: WaveformPacket) {
+    out.push_byte(wf.descriptor_index)
+    out.push_u64_le(wf.byte_offset)
+    out.push_u32_le(wf.packet_size)
+    push_f32_le(mut out, wf.return_point_location)
+    push_f32_le(mut out, wf.x_t)
+    push_f32_le(mut out, wf.y_t)
+    push_f32_le(mut out, wf.z_t)
+}
+
+/// Encode and append an unscaled `RawPoint`, automatically updating point counts,
+/// per-return counters, and world bounding box.
+pub fn LasWriter.write_raw_point(mut w: LasWriter, rp: RawPoint) fails { LasError } {
+    if w.phase is .Evlrs {
+        fail .InvalidWriterState
+    }
+    if w.phase is .Vlrs {
+        if w.buf.len() > std.u32.MAX.to_u64() {
+            fail .IntegerOverflow
+        }
+        w.offset_to_point_data = w.buf.len().to_u32()
+        w.phase = .Points
+    }
+    if rp.extra_bytes.len() != w.cfg.extra_bytes_len.to_u64() {
+        fail .ExtraBytesLengthMismatch {
+            expected: w.cfg.extra_bytes_len,
+            actual: rp.extra_bytes.len(),
+        }
+    }
+
+    let fmt: PointFormatInfo = w.fmt_info
+    if fmt.has_gps_time != (rp.gps_time is .Some(_))
+        || fmt.has_color != (rp.color is .Some(_))
+        || fmt.has_nir != (rp.nir is .Some(_))
+        || fmt.has_waveform != (rp.waveform is .Some(_))
+    {
+        fail .PointFormatMismatch { format: fmt.id }
+    }
+
+    if !fmt.is_extended {
+        if rp.return_number > 7u8 {
+            fail .ReturnNumberOutOfRange { value: rp.return_number, max: 7u8 }
+        }
+        if rp.number_of_returns > 7u8 {
+            fail .ReturnNumberOutOfRange { value: rp.number_of_returns, max: 7u8 }
+        }
+        if rp.scanner_channel != 0u8 {
+            fail .ScannerChannelOutOfRange { value: rp.scanner_channel }
+        }
+        if rp.classification > 31u8 {
+            fail .ClassificationOutOfRange { value: rp.classification, max: 31u8 }
+        }
+
+        let f0: u8 = (rp.return_number & 0x07u8)
+            | ((rp.number_of_returns & 0x07u8) << 3u8)
+            | (if rp.scan_direction { 0x40u8 } else { 0u8 })
+            | (if rp.edge_of_flight_line { 0x80u8 } else { 0u8 })
+
+        let cls_bits: u8 = if rp.classification_flags.overlap {
+            12u8
+        } else {
+            rp.classification & 0x1Fu8
+        }
+        let f1: u8 = cls_bits
+            | (if rp.classification_flags.synthetic { 0x20u8 } else { 0u8 })
+            | (if rp.classification_flags.key_point { 0x40u8 } else { 0u8 })
+            | (if rp.classification_flags.withheld { 0x80u8 } else { 0u8 })
+
+        w.buf.push_u32_le(rp.x.to_u32())
+        w.buf.push_u32_le(rp.y.to_u32())
+        w.buf.push_u32_le(rp.z.to_u32())
+        w.buf.push_u16_le(rp.intensity)
+        w.buf.push_byte(f0)
+        w.buf.push_byte(f1)
+        w.buf.push_byte(rp.scan_angle_rank.to_u8())
+        w.buf.push_byte(rp.user_data)
+        w.buf.push_u16_le(rp.point_source_id)
+
+        if rp.gps_time is .Some(t) {
+            push_f64_le(mut w.buf, t)
+        }
+        if rp.color is .Some(c) {
+            w.buf.push_u16_le(c.r)
+            w.buf.push_u16_le(c.g)
+            w.buf.push_u16_le(c.b)
+        }
+        if rp.waveform is .Some(wf) {
+            push_waveform(mut w.buf, wf)
+        }
+    } else {
+        if rp.return_number > 15u8 {
+            fail .ReturnNumberOutOfRange { value: rp.return_number, max: 15u8 }
+        }
+        if rp.number_of_returns > 15u8 {
+            fail .ReturnNumberOutOfRange { value: rp.number_of_returns, max: 15u8 }
+        }
+        if rp.scanner_channel > 3u8 {
+            fail .ScannerChannelOutOfRange { value: rp.scanner_channel }
+        }
+
+        let f0: u8 = (rp.return_number & 0x0Fu8) | ((rp.number_of_returns & 0x0Fu8) << 4u8)
+        let f1: u8 = (if rp.classification_flags.synthetic { 0x01u8 } else { 0u8 })
+            | (if rp.classification_flags.key_point { 0x02u8 } else { 0u8 })
+            | (if rp.classification_flags.withheld { 0x04u8 } else { 0u8 })
+            | (if rp.classification_flags.overlap { 0x08u8 } else { 0u8 })
+            | ((rp.scanner_channel & 0x03u8) << 4u8)
+            | (if rp.scan_direction { 0x40u8 } else { 0u8 })
+            | (if rp.edge_of_flight_line { 0x80u8 } else { 0u8 })
+
+        w.buf.push_u32_le(rp.x.to_u32())
+        w.buf.push_u32_le(rp.y.to_u32())
+        w.buf.push_u32_le(rp.z.to_u32())
+        w.buf.push_u16_le(rp.intensity)
+        w.buf.push_byte(f0)
+        w.buf.push_byte(f1)
+        w.buf.push_byte(rp.classification)
+        w.buf.push_byte(rp.user_data)
+        w.buf.push_u16_le(rp.scan_angle_raw.to_u16())
+        w.buf.push_u16_le(rp.point_source_id)
+
+        if rp.gps_time is .Some(t) {
+            push_f64_le(mut w.buf, t)
+        }
+        if rp.color is .Some(c) {
+            w.buf.push_u16_le(c.r)
+            w.buf.push_u16_le(c.g)
+            w.buf.push_u16_le(c.b)
+        }
+        if rp.nir is .Some(nir_val) {
+            w.buf.push_u16_le(nir_val)
+        }
+        if rp.waveform is .Some(wf) {
+            push_waveform(mut w.buf, wf)
+        }
+    }
+
+    if rp.extra_bytes.len() > 0u64 {
+        w.buf.push_bytes(rp.extra_bytes)
+    }
+
+    let wx: f64 = w.cfg.transform.apply_x(rp.x)
+    let wy: f64 = w.cfg.transform.apply_y(rp.y)
+    let wz: f64 = w.cfg.transform.apply_z(rp.z)
+    w.bounds.grow(wx, wy, wz)
+    w.point_count += 1u64
+    if rp.return_number >= 1u8 && rp.return_number <= 15u8 {
+        let idx: u64 = (rp.return_number - 1u8).to_u64()
+        w.points_by_return[idx] += 1u64
+    }
+}
+
+/// Encode and append a world-coordinate `Point` (quantizing `x/y/z` via `cfg.transform`).
+pub fn LasWriter.write_point(mut w: LasWriter, p: Point) fails { LasError } {
+    let rx: i32 = w.cfg.transform.inverse_x(p.x)?
+    let ry: i32 = w.cfg.transform.inverse_y(p.y)?
+    let rz: i32 = w.cfg.transform.inverse_z(p.z)?
+
+    let angle_raw: i16 = if w.fmt_info.is_extended {
+        if p.scan_angle_raw != 0i16 {
+            p.scan_angle_raw
+        } else {
+            (p.scan_angle_deg / EXTENDED_SCAN_ANGLE_SCALE).round().to_i16()
+        }
+    } else {
+        p.scan_angle_rank.to_i16()
+    }
+    let angle_rank: i8 = if w.fmt_info.is_extended {
+        p.scan_angle_rank
+    } else if p.scan_angle_rank != 0i8 {
+        p.scan_angle_rank
+    } else {
+        p.scan_angle_deg.round().to_i8()
+    }
+
+    let rp: RawPoint = RawPoint {
+        x: rx,
+        y: ry,
+        z: rz,
+        intensity: p.intensity,
+        return_number: p.return_number,
+        number_of_returns: p.number_of_returns,
+        classification_flags: p.classification_flags,
+        scanner_channel: p.scanner_channel,
+        scan_direction: p.scan_direction,
+        edge_of_flight_line: p.edge_of_flight_line,
+        classification: p.classification,
+        scan_angle_rank: angle_rank,
+        scan_angle_raw: angle_raw,
+        scan_angle_deg: p.scan_angle_deg,
+        user_data: p.user_data,
+        point_source_id: p.point_source_id,
+        gps_time: p.gps_time,
+        color: p.color,
+        nir: p.nir,
+        waveform: p.waveform,
+        extra_bytes: p.extra_bytes,
+    }
+    w.write_raw_point(rp)?
+}
+
+/// Finalize the Public Header Block in place and return the complete LAS file as `std.bytes.Bytes`.
+pub fn LasWriter.finish_bytes(move w: LasWriter) -> std.bytes.Bytes fails { LasError } {
+    let legacy_count: u32 = 0u32
+    let legacy_returns: [u32; 5] = [0u32; 5]
+    let ext_count: u64 = 0u64
+    let ext_returns: [u64; 15] = [0u64; 15]
+
+    if !w.cfg.version.supports_large_files() {
+        if w.point_count > std.u32.MAX.to_u64() {
+            fail .TooManyPointsForVersion {
+                count: w.point_count,
+                version_minor: w.cfg.version.minor,
+            }
+        }
+        legacy_count = w.point_count.to_u32()
+        let i: u64 = 0u64
+        while i < 5u64 {
+            legacy_returns[i] = w.points_by_return[i].to_u32()
+            i += 1u64
+        }
+    } else {
+        ext_count = w.point_count
+        ext_returns = w.points_by_return
+        // ASPRS LAS 1.4 R15: extended formats (6..=10) or >u32::MAX leave legacy counters 0;
+        // legacy formats (0..=5) within u32::MAX synchronize both legacy and extended counters.
+        if !w.fmt_info.is_extended && w.point_count <= std.u32.MAX.to_u64() {
+            legacy_count = w.point_count.to_u32()
+            let i: u64 = 0u64
+            while i < 5u64 {
+                if w.points_by_return[i] <= std.u32.MAX.to_u64() {
+                    legacy_returns[i] = w.points_by_return[i].to_u32()
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    let final_bounds: Bounds = if w.point_count > 0u64 { w.bounds } else { Bounds.zero() }
+    let final_offset: u32 = if w.phase is .Vlrs {
+        if w.buf.len() > std.u32.MAX.to_u64() {
+            fail .IntegerOverflow
+        }
+        w.buf.len().to_u32()
+    } else {
+        w.offset_to_point_data
+    }
+
+    let hdr: Header = Header {
+        file_source_id: w.cfg.file_source_id,
+        global_encoding: w.cfg.global_encoding,
+        guid: w.cfg.guid,
+        version: w.cfg.version,
+        system_identifier: w.cfg.system_identifier,
+        generating_software: w.cfg.generating_software,
+        creation_day_of_year: w.cfg.creation_day_of_year,
+        creation_year: w.cfg.creation_year,
+        header_size: w.header_size,
+        offset_to_point_data: final_offset,
+        number_of_vlrs: w.vlr_count,
+        point_data_record_format: w.fmt_info.id,
+        point_data_record_length: w.record_len,
+        legacy_number_of_point_records: legacy_count,
+        legacy_number_of_points_by_return: legacy_returns,
+        transform: w.cfg.transform,
+        bounds: final_bounds,
+        start_of_waveform_data: if w.cfg.version.supports_waveforms() {
+            w.cfg.start_of_waveform_data
+        } else {
+            0u64
+        },
+        start_of_first_evlr: if w.evlr_count > 0u32 { w.start_of_first_evlr } else { 0u64 },
+        number_of_evlrs: w.evlr_count,
+        extended_number_of_point_records: ext_count,
+        extended_number_of_points_by_return: ext_returns,
+    }
+
+    let hdr_slice: [u8] = w.buf.slice_mut(0u64, w.header_size.to_u64())
+    hdr.write_into(mut hdr_slice)?
+    match move w {
+        LasWriter { buf, .. } => buf,
+    }
+}
+
+/// Finalize the Public Header Block in place and return the complete LAS file as `Vec<u8>`.
+pub fn LasWriter.finish(move w: LasWriter) -> Vec<u8> fails { LasError } {
+    w.finish_bytes()?.into_vec()
+}

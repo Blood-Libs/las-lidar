@@ -1,0 +1,13 @@
+/// Pure Blood zero-allocation binary codec for ASPRS LAS 1.0–1.4 (LiDAR Geospatial
+/// Point Cloud): Public Header Block (227B / 235B / 375B), zero-copy VLRs & EVLRs
+/// with GeoTIFF GeoKeyDirectoryTag (34735) and WKT CRS (2112) decoders, all Point
+/// Data Record Formats 0..=10 with zero-allocation `PointIter`, and canonical
+/// `LasWriter` (LAS 1.2 & 1.4).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "las_lidar"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

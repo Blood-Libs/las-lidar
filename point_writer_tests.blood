@@ -1,0 +1,804 @@
+/// Exhaustive tests for ASPRS LAS Point Data Record Formats `0..=10`, bit-packing,
+/// `Classification` table, `LasWriter` canonical round-trips (LAS 1.2 & 1.4),
+/// `@budget(max_heap_allocs: 0)` streaming proofs across Formats 0, 1, 2, 3, 6, 7, 8,
+/// and `std.Tape` property / zero-trap fuzz tests.
+namespace las_lidar
+
+priv fn build_sample_raw_point(fmt: u8, idx: i32, extra: [u8]) -> RawPoint from { extra } {
+    let info: PointFormatInfo = PointFormatInfo.from_raw(fmt) ?? PointFormatInfo {
+        id: 0u8,
+        min_length: 20u16,
+        is_extended: false,
+        has_gps_time: false,
+        has_color: false,
+        has_nir: false,
+        has_waveform: false,
+    }
+    let ret: u8 = if info.is_extended {
+        ((idx & 14i32) + 1i32).to_u8()
+    } else {
+        ((idx & 6i32) + 1i32).to_u8()
+    }
+    let nret: u8 = if info.is_extended { 15u8 } else { 7u8 }
+    let cls: u8 = if info.is_extended {
+        ((idx * 13i32) & 255i32).to_u8()
+    } else {
+        let c: u8 = ((idx * 3i32) & 31i32).to_u8()
+        if c == 12u8 { 2u8 } else { c }
+    }
+    let flags: ClassificationFlags = ClassificationFlags {
+        synthetic: (idx & 1i32) != 0i32,
+        key_point: (idx & 2i32) != 0i32,
+        withheld: (idx & 4i32) != 0i32,
+        overlap: if info.is_extended { (idx & 8i32) != 0i32 } else { false },
+    }
+    let ch: u8 = if info.is_extended { (idx & 3i32).to_u8() } else { 0u8 }
+    let angle_raw: i16 = if info.is_extended {
+        (-15000i32 + ((idx & 127i32) * 200i32)).to_i16()
+    } else {
+        (-45i32 + ((idx & 15i32) * 5i32)).to_i16()
+    }
+    let angle_rank: i8 = if info.is_extended {
+        (angle_raw.to_f32() * EXTENDED_SCAN_ANGLE_SCALE).round().to_i8()
+    } else {
+        angle_raw.to_i8()
+    }
+    let angle_deg: f32 = if info.is_extended {
+        angle_raw.to_f32() * EXTENDED_SCAN_ANGLE_SCALE
+    } else {
+        angle_rank.to_f32()
+    }
+
+    RawPoint {
+        x: 1000i32 + idx * 17i32,
+        y: -2000i32 + idx * 31i32,
+        z: 500i32 - idx * 5i32,
+        intensity: (100u16 + (idx.to_u16() * 73u16)),
+        return_number: ret,
+        number_of_returns: nret,
+        classification_flags: flags,
+        scanner_channel: ch,
+        scan_direction: (idx & 1i32) == 0i32,
+        edge_of_flight_line: (idx & 3i32) == 3i32,
+        classification: cls,
+        scan_angle_rank: angle_rank,
+        scan_angle_raw: angle_raw,
+        scan_angle_deg: angle_deg,
+        user_data: (idx * 19i32).to_u8(),
+        point_source_id: (10u16 + idx.to_u16()),
+        gps_time: if info.has_gps_time { .Some(1024.0f64 + idx.to_f64() * 0.25f64) } else { .None },
+        color: if info.has_color {
+            .Some(Color.new(1000u16 + idx.to_u16(), 2000u16 + idx.to_u16(), 3000u16 + idx.to_u16()))
+        } else {
+            .None
+        },
+        nir: if info.has_nir { .Some(5000u16 + idx.to_u16() * 11u16) } else { .None },
+        waveform: if info.has_waveform {
+            .Some(WaveformPacket {
+                descriptor_index: 1u8,
+                byte_offset: 4096u64 + idx.to_u64() * 64u64,
+                packet_size: 128u32,
+                return_point_location: 12.5f32,
+                x_t: 0.25f32,
+                y_t: -0.5f32,
+                z_t: 1.0f32,
+            })
+        } else {
+            .None
+        },
+        extra_bytes: extra,
+    }
+}
+
+priv fn roundtrip_format(fmt: u8, extra_len: u16) fails { LasError } {
+    let t: Transform = Transform.uniform(0.0078125f64, 512.0f64, -256.0f64, 64.0f64)
+    let cfg: LasWriterConfig = LasWriterConfig.v1_4(fmt, t)
+    cfg.extra_bytes_len = extra_len
+    let w: LasWriter = LasWriter.new(move cfg)?
+
+    let extra_buf: Vec<u8> = Vec.with_capacity<u8>(extra_len.to_u64())
+    let e: u64 = 0u64
+    while e < extra_len.to_u64() {
+        extra_buf.push((0xA0u8 + e.to_u8()))
+        e += 1u64
+    }
+
+    let i: i32 = 0i32
+    while i < 16i32 {
+        let rp: RawPoint = build_sample_raw_point(fmt, i, extra_buf.view_of())
+        w.write_raw_point(rp)?
+        i += 1i32
+    }
+    let file: Vec<u8> = w.finish()?
+
+    let hdr: Header = Header.parse(file.view_of())?
+    assert hdr.point_data_record_format == fmt
+    assert hdr.extra_bytes_len()? == extra_len
+    assert hdr.number_of_point_records() == 16u64
+
+    let pit: PointIter = hdr.points(file.view_of())?
+    assert pit.len() == 16u64
+    let raw_it: PointIter = hdr.points(file.view_of())?
+    i = 0i32
+    while i < 16i32 {
+        let expected: RawPoint = build_sample_raw_point(fmt, i, extra_buf.view_of())
+        let .Some(got_raw) = raw_it.next_raw_point() else { assert false; return }
+        assert got_raw == expected
+
+        let .Some(got_pt) = pit.next_point() else { assert false; return }
+        assert got_pt.raw_x == expected.x
+        assert got_pt.raw_y == expected.y
+        assert got_pt.raw_z == expected.z
+        assert got_pt.x.to_bits() == t.apply_x(expected.x).to_bits()
+        assert got_pt.y.to_bits() == t.apply_y(expected.y).to_bits()
+        assert got_pt.z.to_bits() == t.apply_z(expected.z).to_bits()
+        assert got_pt.intensity == expected.intensity
+        assert got_pt.return_number == expected.return_number
+        assert got_pt.number_of_returns == expected.number_of_returns
+        assert got_pt.classification_flags == expected.classification_flags
+        assert got_pt.scanner_channel == expected.scanner_channel
+        assert got_pt.scan_direction == expected.scan_direction
+        assert got_pt.edge_of_flight_line == expected.edge_of_flight_line
+        assert got_pt.classification == expected.classification
+        assert got_pt.scan_angle_rank == expected.scan_angle_rank
+        assert got_pt.scan_angle_raw == expected.scan_angle_raw
+        assert got_pt.scan_angle_deg.to_bits() == expected.scan_angle_deg.to_bits()
+        assert got_pt.user_data == expected.user_data
+        assert got_pt.point_source_id == expected.point_source_id
+        assert got_pt.gps_time == expected.gps_time
+        assert got_pt.color == expected.color
+        assert got_pt.nir == expected.nir
+        assert got_pt.waveform == expected.waveform
+        assert std.bytes.eq(got_pt.extra_bytes, extra_buf.view_of())
+        assert hdr.bounds.contains(got_pt.x, got_pt.y, got_pt.z)
+        i += 1i32
+    }
+    assert pit.next_point() is .None
+    assert raw_it.next_raw_point() is .None
+}
+
+test "roundtrip_point_format_0_exact_and_extra_bytes" {
+    roundtrip_format(0u8, 0u16)?
+    roundtrip_format(0u8, 5u16)?
+}
+
+test "roundtrip_point_format_1_exact_and_extra_bytes" {
+    roundtrip_format(1u8, 0u16)?
+    roundtrip_format(1u8, 8u16)?
+}
+
+test "roundtrip_point_format_2_exact_and_extra_bytes" {
+    roundtrip_format(2u8, 0u16)?
+    roundtrip_format(2u8, 3u16)?
+}
+
+test "roundtrip_point_format_3_exact_and_extra_bytes" {
+    roundtrip_format(3u8, 0u16)?
+    roundtrip_format(3u8, 7u16)?
+}
+
+test "roundtrip_point_formats_4_and_5_waveforms" {
+    roundtrip_format(4u8, 0u16)?
+    roundtrip_format(5u8, 4u16)?
+}
+
+test "roundtrip_point_format_6_exact_and_extra_bytes" {
+    roundtrip_format(6u8, 0u16)?
+    roundtrip_format(6u8, 6u16)?
+}
+
+test "roundtrip_point_format_7_exact_and_extra_bytes" {
+    roundtrip_format(7u8, 0u16)?
+    roundtrip_format(7u8, 4u16)?
+}
+
+test "roundtrip_point_format_8_rgb_nir_and_extra_bytes" {
+    roundtrip_format(8u8, 0u16)?
+    roundtrip_format(8u8, 12u16)?
+}
+
+test "roundtrip_point_formats_9_and_10_extended_waveforms" {
+    roundtrip_format(9u8, 0u16)?
+    roundtrip_format(10u8, 2u16)?
+}
+
+test "bit_packing_legacy_and_extended_exhaustive" {
+    // Legacy Format 0: verify exact bit positions of return_number, number_of_returns,
+    // scan_direction, edge_of_flight_line, classification, synthetic, key_point, withheld, overlap(12)
+    let cfg12: LasWriterConfig = LasWriterConfig.v1_2(0u8, Transform.default())
+    let w12: LasWriter = LasWriter.new(move cfg12)?
+    let p_ov: Point = Point.xyz(1.0f64, 2.0f64, 3.0f64)
+    p_ov.return_number = 7u8
+    p_ov.number_of_returns = 7u8
+    p_ov.scan_direction = true
+    p_ov.edge_of_flight_line = true
+    p_ov.classification = 12u8
+    p_ov.classification_flags = ClassificationFlags {
+        synthetic: true,
+        key_point: true,
+        withheld: true,
+        overlap: true,
+    }
+    p_ov.scan_angle_rank = -90i8
+    w12.write_point(p_ov)?
+    let bytes12: Vec<u8> = w12.finish()?
+    // Byte 227+14 should be 0b11_111_111 = 0xFF
+    assert bytes12[227u64 + 14u64] == 0xFFu8
+    // Byte 227+15 should be (1<<7)|(1<<6)|(1<<5)|12 = 0xEC
+    assert bytes12[227u64 + 15u64] == 0xECu8
+    // Byte 227+16 should be -90i8 as u8 (0xA6)
+    assert bytes12[227u64 + 16u64] == (-90i8).to_u8()
+
+    let hdr12: Header = Header.parse(bytes12.view_of())?
+    let it12: PointIter = hdr12.points(bytes12.view_of())?
+    let .Some(d12) = it12.next_point() else { assert false; return }
+    assert d12.return_number == 7u8
+    assert d12.number_of_returns == 7u8
+    assert d12.scan_direction
+    assert d12.edge_of_flight_line
+    assert d12.classification == 12u8
+    assert d12.classification_enum() == .OverlapPoints
+    assert d12.classification_flags.synthetic
+    assert d12.classification_flags.key_point
+    assert d12.classification_flags.withheld
+    assert d12.classification_flags.overlap
+    assert d12.scan_angle_rank == -90i8
+    assert d12.scan_angle_deg == -90.0f32
+
+    // Extended Format 6: test all 16 combinations of ClassificationFlags and all 4 scanner channels
+    let cfg14: LasWriterConfig = LasWriterConfig.v1_4(6u8, Transform.default())
+    let w14: LasWriter = LasWriter.new(move cfg14)?
+    let mask: u8 = 0u8
+    while mask < 16u8 {
+        let pt: Point = Point.xyz(mask.to_f64(), 0.0f64, 0.0f64)
+        pt.return_number = mask
+        pt.number_of_returns = 15u8
+        pt.classification_flags = ClassificationFlags {
+            synthetic: (mask & 1u8) != 0u8,
+            key_point: (mask & 2u8) != 0u8,
+            withheld: (mask & 4u8) != 0u8,
+            overlap: (mask & 8u8) != 0u8,
+        }
+        pt.scanner_channel = mask & 3u8
+        pt.scan_direction = (mask & 4u8) != 0u8
+        pt.edge_of_flight_line = (mask & 8u8) != 0u8
+        pt.classification = 18u8 + mask * 10u8
+        pt.scan_angle_raw = (-30000i32 + mask.to_i32() * 4000i32).to_i16()
+        pt.gps_time = .Some(500.0f64 + mask.to_f64())
+        w14.write_point(pt)?
+        mask += 1u8
+    }
+    let bytes14: Vec<u8> = w14.finish()?
+    let hdr14: Header = Header.parse(bytes14.view_of())?
+    // LAS 1.4 extended format must leave legacy count == 0 and store count in extended field
+    assert hdr14.legacy_number_of_point_records == 0u32
+    assert hdr14.extended_number_of_point_records == 16u64
+    assert hdr14.number_of_point_records() == 16u64
+    assert hdr14.number_of_points_by_return(15u8) == 1u64
+
+    let it14: PointIter = hdr14.points(bytes14.view_of())?
+    mask = 0u8
+    while mask < 16u8 {
+        let .Some(dp) = it14.next_point() else { assert false; return }
+        assert dp.return_number == mask
+        assert dp.number_of_returns == 15u8
+        assert dp.classification_flags.synthetic == ((mask & 1u8) != 0u8)
+        assert dp.classification_flags.key_point == ((mask & 2u8) != 0u8)
+        assert dp.classification_flags.withheld == ((mask & 4u8) != 0u8)
+        assert dp.classification_flags.overlap == ((mask & 8u8) != 0u8)
+        assert dp.scanner_channel == (mask & 3u8)
+        assert dp.scan_direction == ((mask & 4u8) != 0u8)
+        assert dp.edge_of_flight_line == ((mask & 8u8) != 0u8)
+        assert dp.classification == (18u8 + mask * 10u8)
+        assert dp.scan_angle_raw == (-30000i32 + mask.to_i32() * 4000i32).to_i16()
+        mask += 1u8
+    }
+}
+
+test "asprs_classification_enum_all_256_codes" {
+    assert Classification.from_u8(0u8) == .CreatedNeverClassified
+    assert Classification.from_u8(1u8) == .Unclassified
+    assert Classification.from_u8(2u8) == .Ground
+    assert Classification.from_u8(3u8) == .LowVegetation
+    assert Classification.from_u8(4u8) == .MediumVegetation
+    assert Classification.from_u8(5u8) == .HighVegetation
+    assert Classification.from_u8(6u8) == .Building
+    assert Classification.from_u8(7u8) == .LowPointNoise
+    assert Classification.from_u8(8u8) == .ModelKeyPoint
+    assert Classification.from_u8(9u8) == .Water
+    assert Classification.from_u8(10u8) == .Rail
+    assert Classification.from_u8(11u8) == .RoadSurface
+    assert Classification.from_u8(12u8) == .OverlapPoints
+    assert Classification.from_u8(13u8) == .WireGuard
+    assert Classification.from_u8(14u8) == .WireConductor
+    assert Classification.from_u8(15u8) == .TransmissionTower
+    assert Classification.from_u8(16u8) == .WireStructureConnector
+    assert Classification.from_u8(17u8) == .BridgeDeck
+    assert Classification.from_u8(18u8) == .HighNoise
+    assert Classification.from_u8(19u8) == .Reserved(19u8)
+    assert Classification.from_u8(63u8) == .Reserved(63u8)
+    assert Classification.from_u8(64u8) == .UserDefinable(64u8)
+    assert Classification.from_u8(255u8) == .UserDefinable(255u8)
+
+    let code: u64 = 0u64
+    while code < 256u64 {
+        let c: u8 = code.to_u8()
+        assert Classification.from_u8(c).to_u8() == c
+        code += 1u64
+    }
+}
+
+test "las_writer_las_1_2_and_1_4_bounds_and_return_counters" {
+    let t: Transform = Transform.uniform(0.0078125f64, 512.0f64, 1024.0f64, 0.0f64)
+    let cfg: LasWriterConfig = LasWriterConfig.v1_2(3u8, t)
+    let w: LasWriter = LasWriter.new(move cfg)?
+    w.add_vlr("LASF_Spec", 1u16, "Classification Lookup", [2u8, 6u8])?
+
+    let p0: Point = Point.xyz(510.0f64, 1020.0f64, -5.0f64)
+    p0.return_number = 1u8
+    p0.number_of_returns = 2u8
+    p0.gps_time = .Some(10.0f64)
+    p0.color = .Some(Color.new(10u16, 20u16, 30u16))
+    w.write_point(p0)?
+
+    let p1: Point = Point.xyz(520.5f64, 1030.25f64, 42.5f64)
+    p1.return_number = 2u8
+    p1.number_of_returns = 2u8
+    p1.gps_time = .Some(11.0f64)
+    p1.color = .Some(Color.new(40u16, 50u16, 60u16))
+    w.write_point(p1)?
+
+    let file: Vec<u8> = w.finish()?
+    let hdr: Header = Header.parse(file.view_of())?
+    assert hdr.version == Version.v1_2()
+    assert hdr.header_size == 227u16
+    assert hdr.offset_to_point_data == 227u32 + 56u32
+    assert hdr.number_of_point_records() == 2u64
+    assert hdr.number_of_points_by_return(1u8) == 1u64
+    assert hdr.number_of_points_by_return(2u8) == 1u64
+    assert hdr.number_of_points_by_return(3u8) == 0u64
+    assert hdr.bounds.min_x == 510.0f64
+    assert hdr.bounds.max_x == 520.5f64
+    assert hdr.bounds.min_y == 1020.0f64
+    assert hdr.bounds.max_y == 1030.25f64
+    assert hdr.bounds.min_z == -5.0f64
+    assert hdr.bounds.max_z == 42.5f64
+}
+
+test "las_writer_validation_errors" {
+    // Reject Format 6 in LAS 1.2
+    let bad_cfg: LasWriterConfig = LasWriterConfig.v1_2(6u8, Transform.default())
+    let r_bad: Result<LasWriter, LasError> = try { LasWriter.new(move bad_cfg)? }
+    assert r_bad is .Err(.InvalidPointFormat { format: 6u8 })
+
+    // Reject EVLR in LAS 1.2
+    let cfg12: LasWriterConfig = LasWriterConfig.v1_2(0u8, Transform.default())
+    let w12: LasWriter = LasWriter.new(move cfg12)?
+    let r_ev: Result<(), LasError> = try { w12.add_evlr("Test", 1u16, "desc", [1u8])? }
+    assert r_ev is .Err(.UnsupportedFeatureForVersion { version_minor: 2u8 })
+
+    // Reject mismatched optional fields (Format 0 given gps_time)
+    let p_bad: Point = Point.xyz(0.0f64, 0.0f64, 0.0f64)
+    p_bad.gps_time = .Some(1.0f64)
+    let r_fmt: Result<(), LasError> = try { w12.write_point(p_bad)? }
+    assert r_fmt is .Err(.PointFormatMismatch { format: 0u8 })
+
+    // Reject adding VLR after writing a point
+    let p_ok: Point = Point.xyz(1.0f64, 2.0f64, 3.0f64)
+    w12.write_point(p_ok)?
+    let r_state: Result<(), LasError> = try { w12.add_vlr("Late", 1u16, "Late", [0u8])? }
+    assert r_state is .Err(.InvalidWriterState)
+
+    // Reject out-of-range coordinate inverse transform
+    let t: Transform = Transform.uniform(0.001f64, 0.0f64, 0.0f64, 0.0f64)
+    let r_inv: Result<i32, LasError> = try { t.inverse_x(1.0e12f64)? }
+    assert r_inv is .Err(.CoordinateOutOfRange)
+}
+
+test "bounds_intersects_and_empty_las_roundtrip" {
+    let a: Bounds = Bounds {
+        min_x: 0.0f64, max_x: 10.0f64,
+        min_y: 0.0f64, max_y: 10.0f64,
+        min_z: 0.0f64, max_z: 10.0f64,
+    }
+    let b: Bounds = Bounds {
+        min_x: 10.0f64, max_x: 20.0f64,
+        min_y: 5.0f64, max_y: 15.0f64,
+        min_z: -5.0f64, max_z: 5.0f64,
+    }
+    let c: Bounds = Bounds {
+        min_x: 11.0f64, max_x: 20.0f64,
+        min_y: 5.0f64, max_y: 15.0f64,
+        min_z: -5.0f64, max_z: 5.0f64,
+    }
+    assert a.intersects(b)
+    assert !a.intersects(c)
+
+    let cfg: LasWriterConfig = LasWriterConfig.v1_4(8u8, Transform.default())
+    let w: LasWriter = LasWriter.new(move cfg)?
+    let bytes: Vec<u8> = w.finish()?
+    let hdr: Header = Header.parse(bytes.view_of())?
+    assert hdr.number_of_point_records() == 0u64
+    assert hdr.bounds == Bounds.zero()
+    let pit: PointIter = hdr.points(bytes.view_of())?
+    assert pit.is_empty()
+    assert pit.next_point() is .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation (`@budget(max_heap_allocs: 0)`) Proofs for PointIter
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_iterate_points_kernel(data: [u8]) -> u64 fails { LasError } {
+    let hdr: Header = Header.parse(data)?
+    let pit: PointIter = hdr.points(data)?
+    let acc: u64 = 0u64
+    let count: u64 = 0u64
+    loop {
+        let .Some(p) = pit.next_point() else { break }
+        acc = acc ^ p.x.to_bits() ^ p.y.to_bits() ^ p.z.to_bits()
+        acc = acc + p.intensity.to_u64() + p.return_number.to_u64() + p.classification.to_u64()
+        if p.gps_time is .Some(t) { acc = acc ^ t.to_bits() }
+        if p.color is .Some(c) { acc = acc + c.r.to_u64() + c.g.to_u64() + c.b.to_u64() }
+        if p.nir is .Some(n) { acc = acc + n.to_u64() }
+        acc = acc + p.extra_bytes.len()
+        count += 1u64
+    }
+    assert count == hdr.number_of_point_records()
+    acc + count
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_iterate_raw_points_kernel(data: [u8]) -> u64 fails { LasError } {
+    let hdr: Header = Header.parse(data)?
+    let pit: PointIter = hdr.points(data)?
+    let acc: u64 = 0u64
+    loop {
+        let .Some(rp) = pit.next_raw_point() else { break }
+        acc = acc + rp.x.to_u32().to_u64() + rp.y.to_u32().to_u64() + rp.z.to_u32().to_u64()
+        acc = acc + rp.intensity.to_u64() + rp.extra_bytes.len()
+    }
+    acc
+}
+
+priv fn make_format_file(fmt: u8, count: i32, extra_len: u16) -> Vec<u8> fails { LasError } {
+    let t: Transform = Transform.uniform(0.0078125f64, 512.0f64, 512.0f64, 64.0f64)
+    let cfg: LasWriterConfig = if fmt <= 3u8 {
+        LasWriterConfig.v1_2(fmt, t)
+    } else {
+        LasWriterConfig.v1_4(fmt, t)
+    }
+    cfg.extra_bytes_len = extra_len
+    let w: LasWriter = LasWriter.new(move cfg)?
+    let extra: Vec<u8> = Vec.with_capacity<u8>(extra_len.to_u64())
+    let k: u64 = 0u64
+    while k < extra_len.to_u64() {
+        extra.push((k + 1u64).to_u8())
+        k += 1u64
+    }
+    let i: i32 = 0i32
+    while i < count {
+        w.write_raw_point(build_sample_raw_point(fmt, i, extra.view_of()))?
+        i += 1i32
+    }
+    w.finish()?
+}
+
+test "zero_alloc_proof_point_iter_formats_0_1_2_3_6_7_8" {
+    let formats: [u8; 7] = [0u8, 1u8, 2u8, 3u8, 6u8, 7u8, 8u8]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let f: u8 = formats[i]
+        let file: Vec<u8> = make_format_file(f, 64i32, 0u16)?
+        let res1: u64 = zero_alloc_iterate_points_kernel(file.view_of())?
+        let res2: u64 = zero_alloc_iterate_raw_points_kernel(file.view_of())?
+        assert res1 != 0u64
+        assert res2 != 0u64
+        i += 1u64
+    }
+}
+
+test "zero_alloc_proof_point_iter_format_3_and_8_with_extra_bytes" {
+    let f3: Vec<u8> = make_format_file(3u8, 200i32, 6u16)?
+    let r3: u64 = zero_alloc_iterate_points_kernel(f3.view_of())?
+    assert r3 != 0u64
+
+    let f8: Vec<u8> = make_format_file(8u8, 200i32, 10u16)?
+    let r8: u64 = zero_alloc_iterate_points_kernel(f8.view_of())?
+    assert r8 != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// std.Tape Property Round-Trip & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+priv fn tape_u16(mut t: std.Tape) -> u16 {
+    (tape_u8(mut t).to_u16() << 8u16) | tape_u8(mut t).to_u16()
+}
+
+priv fn tape_i32_small(mut t: std.Tape) -> i32 {
+    t.pick(200_001u64).to_i32() - 100_000i32
+}
+
+test "property_tape_las_roundtrip_all_main_formats" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let formats: [u8; 7] = [0u8, 1u8, 2u8, 3u8, 6u8, 7u8, 8u8]
+    let fmt: u8 = formats[t.pick(7u64)]
+    let info: PointFormatInfo = PointFormatInfo.from_raw(fmt)?
+    let extra_len: u16 = t.pick(5u64).to_u16()
+    let tr: Transform = Transform.uniform(0.0078125f64, 512.0f64, 1024.0f64, -64.0f64)
+
+    let cfg: LasWriterConfig = if fmt <= 3u8 && t.pick(2u64) == 0u64 {
+        LasWriterConfig.v1_2(fmt, tr)
+    } else {
+        LasWriterConfig.v1_4(fmt, tr)
+    }
+    let is_v14: bool = cfg.version.supports_evlrs()
+    cfg.extra_bytes_len = extra_len
+    cfg.file_source_id = tape_u16(mut t)
+
+    let w: LasWriter = LasWriter.new(move cfg)?
+    let n_vlrs: u64 = t.pick(3u64)
+    let vi: u64 = 0u64
+    while vi < n_vlrs {
+        let vlen: u64 = t.pick(17u64)
+        let vdata: Vec<u8> = Vec.with_capacity<u8>(vlen)
+        let k: u64 = 0u64
+        while k < vlen {
+            vdata.push(tape_u8(mut t))
+            k += 1u64
+        }
+        w.add_vlr("TapeVLR", (100u64 + vi).to_u16(), "Property VLR", vdata.view_of())?
+        vi += 1u64
+    }
+
+    let n_pts: u64 = t.pick(12u64)
+    let xs: Vec<i32> = Vec.with_capacity<i32>(n_pts)
+    let ys: Vec<i32> = Vec.with_capacity<i32>(n_pts)
+    let zs: Vec<i32> = Vec.with_capacity<i32>(n_pts)
+    let ints: Vec<u16> = Vec.with_capacity<u16>(n_pts)
+
+    let extra: Vec<u8> = Vec.with_capacity<u8>(extra_len.to_u64())
+    let ek: u64 = 0u64
+    while ek < extra_len.to_u64() {
+        extra.push(tape_u8(mut t))
+        ek += 1u64
+    }
+
+    let pi: u64 = 0u64
+    while pi < n_pts {
+        let rx: i32 = tape_i32_small(mut t)
+        let ry: i32 = tape_i32_small(mut t)
+        let rz: i32 = tape_i32_small(mut t)
+        let inten: u16 = tape_u16(mut t)
+        xs.push(rx)
+        ys.push(ry)
+        zs.push(rz)
+        ints.push(inten)
+
+        let ret_max: u64 = if info.is_extended { 16u64 } else { 8u64 }
+        let ret: u8 = t.pick(ret_max).to_u8()
+        let nret: u8 = t.pick(ret_max).to_u8()
+        let cls: u8 = if info.is_extended {
+            tape_u8(mut t)
+        } else {
+            let c: u8 = t.pick(32u64).to_u8()
+            if c == 12u8 { 2u8 } else { c }
+        }
+        let rp: RawPoint = RawPoint {
+            x: rx,
+            y: ry,
+            z: rz,
+            intensity: inten,
+            return_number: ret,
+            number_of_returns: nret,
+            classification_flags: ClassificationFlags {
+                synthetic: t.pick(2u64) == 1u64,
+                key_point: t.pick(2u64) == 1u64,
+                withheld: t.pick(2u64) == 1u64,
+                overlap: if info.is_extended { t.pick(2u64) == 1u64 } else { false },
+            },
+            scanner_channel: if info.is_extended { t.pick(4u64).to_u8() } else { 0u8 },
+            scan_direction: t.pick(2u64) == 1u64,
+            edge_of_flight_line: t.pick(2u64) == 1u64,
+            classification: cls,
+            scan_angle_rank: (t.pick(181u64).to_i32() - 90i32).to_i8(),
+            scan_angle_raw: (t.pick(60001u64).to_i32() - 30000i32).to_i16(),
+            scan_angle_deg: 0.0f32,
+            user_data: tape_u8(mut t),
+            point_source_id: tape_u16(mut t),
+            gps_time: if info.has_gps_time { .Some((t.pick(65536u64).to_f64()) * 0.125f64) } else { .None },
+            color: if info.has_color {
+                .Some(Color.new(tape_u16(mut t), tape_u16(mut t), tape_u16(mut t)))
+            } else {
+                .None
+            },
+            nir: if info.has_nir { .Some(tape_u16(mut t)) } else { .None },
+            waveform: .None,
+            extra_bytes: extra.view_of(),
+        }
+        w.write_raw_point(rp)?
+        pi += 1u64
+    }
+
+    if is_v14 && t.pick(2u64) == 1u64 {
+        w.add_evlr("TapeEVLR", 77u16, "Tail", [1u8, 2u8, 3u8])?
+    }
+
+    let wire: Vec<u8> = w.finish()?
+    let hdr: Header = Header.parse(wire.view_of())?
+    assert hdr.number_of_point_records() == n_pts
+    assert hdr.number_of_vlrs == n_vlrs.to_u32()
+
+    let vit: VlrIter = hdr.vlrs(wire.view_of())
+    let seen_vlrs: u64 = 0u64
+    loop {
+        let .Some(_) = vit.next()? else { break }
+        seen_vlrs += 1u64
+    }
+    assert seen_vlrs == n_vlrs
+
+    let pit: PointIter = hdr.points(wire.view_of())?
+    let idx: u64 = 0u64
+    loop {
+        let .Some(pt) = pit.next_point() else { break }
+        assert pt.raw_x == xs[idx]
+        assert pt.raw_y == ys[idx]
+        assert pt.raw_z == zs[idx]
+        assert pt.x.to_bits() == tr.apply_x(xs[idx]).to_bits()
+        assert pt.y.to_bits() == tr.apply_y(ys[idx]).to_bits()
+        assert pt.z.to_bits() == tr.apply_z(zs[idx]).to_bits()
+        assert pt.intensity == ints[idx]
+        assert std.bytes.eq(pt.extra_bytes, extra.view_of())
+        idx += 1u64
+    }
+    assert idx == n_pts
+}
+
+priv fn verify_untrusted_no_trap(buf: [u8]) {
+    let magic_ok: bool = is_las_magic(buf)
+    let _ = try { GeoKeyIter.parse(buf)? }
+    let res: Result<Header, LasError> = try { Header.parse(buf)? }
+    let .Ok(hdr) = res else { return }
+    assert magic_ok
+    assert hdr.header_size >= hdr.version.min_header_size()
+    assert hdr.offset_to_point_data.to_u64() <= buf.len()
+
+    let vit: VlrIter = hdr.vlrs(buf)
+    let v_guard: u64 = 0u64
+    while v_guard < 32u64 {
+        let next_v: Result<Option<VlrView>, LasError> = try { vit.next()? }
+        match next_v {
+            .Ok(.Some(v)) => {
+                let _ = v.is_crs()
+                if v.is_geotiff_directory() {
+                    let _ = try { GeoKeyIter.parse(v.data)? }
+                }
+            },
+            _ => break,
+        }
+        v_guard += 1u64
+    }
+
+    let eit: EvlrIter = hdr.evlrs(buf)
+    let e_guard: u64 = 0u64
+    while e_guard < 32u64 {
+        let next_e: Result<Option<EvlrView>, LasError> = try { eit.next()? }
+        match next_e {
+            .Ok(.Some(_)) => {},
+            _ => break,
+        }
+        e_guard += 1u64
+    }
+
+    let pit_res: Result<PointIter, LasError> = try { hdr.points(buf)? }
+    if pit_res is .Ok(pit_val) {
+        let pit: PointIter = pit_val
+        let p_guard: u64 = 0u64
+        while p_guard < 64u64 {
+            let .Some(_) = pit.next_point() else { break }
+            p_guard += 1u64
+        }
+    }
+}
+
+test "fuzz_tape_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(512u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        buf.push(tape_u8(mut t))
+        i += 1u64
+    }
+    verify_untrusted_no_trap(buf.view_of())
+}
+
+test "fuzz_tape_lasf_prefixed_mutated_headers_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = 227u64 + t.pick(320u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        buf.push(tape_u8(mut t))
+        i += 1u64
+    }
+    // Inject valid "LASF" magic and plausible version to exercise deep header/VLR/point checks
+    buf[0u64] = 76u8
+    buf[1u64] = 65u8
+    buf[2u64] = 83u8
+    buf[3u64] = 70u8
+    buf[24u64] = 1u8
+    buf[25u64] = t.pick(5u64).to_u8()
+    let hs: u16 = if buf[25u64] == 4u8 { 375u16 } else if buf[25u64] == 3u8 { 235u16 } else { 227u16 }
+    if len >= hs.to_u64() {
+        let s: [u8] = buf.slice_mut(94u64, 96u64)
+        std.bytes.store_u16_le_slice(mut s, 0u64, hs)
+        let sc: [u8] = buf.slice_mut(131u64, 179u64)
+        store_f64_le_slice(mut sc, 0u64, 0.01f64)
+        store_f64_le_slice(mut sc, 8u64, 0.01f64)
+        store_f64_le_slice(mut sc, 16u64, 0.01f64)
+        store_f64_le_slice(mut sc, 24u64, 0.0f64)
+        store_f64_le_slice(mut sc, 32u64, 0.0f64)
+        store_f64_le_slice(mut sc, 40u64, 0.0f64)
+    }
+    verify_untrusted_no_trap(buf.view_of())
+}
+
+test "writer_rejects_range_and_extra_bytes_violations" {
+    let cfg: LasWriterConfig = LasWriterConfig.v1_2(0u8, Transform.default())
+    cfg.extra_bytes_len = 2u16
+    let w: LasWriter = LasWriter.new(move cfg)?
+
+    let p_ret: Point = Point.xyz(0.0f64, 0.0f64, 0.0f64)
+    p_ret.extra_bytes = [1u8, 2u8]
+    p_ret.return_number = 8u8
+    let r1: Result<(), LasError> = try { w.write_point(p_ret)? }
+    assert r1 is .Err(.ReturnNumberOutOfRange { value: 8u8, max: 7u8 })
+
+    let p_ch: Point = Point.xyz(0.0f64, 0.0f64, 0.0f64)
+    p_ch.extra_bytes = [1u8, 2u8]
+    p_ch.scanner_channel = 1u8
+    let r2: Result<(), LasError> = try { w.write_point(p_ch)? }
+    assert r2 is .Err(.ScannerChannelOutOfRange { value: 1u8 })
+
+    let p_cls: Point = Point.xyz(0.0f64, 0.0f64, 0.0f64)
+    p_cls.extra_bytes = [1u8, 2u8]
+    p_cls.classification = 40u8
+    let r3: Result<(), LasError> = try { w.write_point(p_cls)? }
+    assert r3 is .Err(.ClassificationOutOfRange { value: 40u8, max: 31u8 })
+
+    let p_eb: Point = Point.xyz(0.0f64, 0.0f64, 0.0f64)
+    p_eb.extra_bytes = [1u8]
+    let r4: Result<(), LasError> = try { w.write_point(p_eb)? }
+    assert r4 is .Err(.ExtraBytesLengthMismatch { expected: 2u16, actual: 1u64 })
+
+    let r5: Result<[u8; 16], LasError> = try { copy_fixed_16("this-user-id-is-longer-than-16")? }
+    assert r5 is .Err(.StringTooLong { max: 16u64, .. })
+}
+
+test "transform_exact_power_of_two_and_bytespan_utilities" {
+    let t: Transform = Transform.uniform(0.0078125f64, 512.0f64, -256.0f64, 128.0f64)
+    assert t.apply_x(0i32) == 512.0f64
+    assert t.apply_x(128i32) == 513.0f64
+    assert t.apply_x(-256i32) == 510.0f64
+    assert t.inverse_x(513.0f64)? == 128i32
+    assert t.inverse_y(-256.125f64)? == -16i32
+    assert t.inverse_z(128.5f64)? == 64i32
+
+    let sp: ByteSpan = ByteSpan.new(2u64, 3u64)
+    assert sp.end() == 5u64
+    assert !sp.is_empty()
+    assert ByteSpan.empty().is_empty()
+    let data: [u8; 6] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8]
+    assert std.bytes.eq(sp.slice(data), [30u8, 40u8, 50u8])
+    assert ascii_eq_ignore_case("LASF_Projection", "lasf_projection")
+    assert !ascii_eq_ignore_case("LASF_Spec", "LASF_Projection")
+}

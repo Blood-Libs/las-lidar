@@ -1,0 +1,251 @@
+/// Zero-allocation error taxonomy (`LasError`), zero-copy `ByteSpan`, little-endian
+/// IEEE-754 float helpers, and fixed-width ASCII string utilities shared across
+/// `las_lidar` modules.
+///
+/// All error and span types are `@derive(Copy, Eq, Show)` so parsers and streaming
+/// iterators perform zero heap allocations on both success and failure paths.
+namespace las_lidar
+
+/// Comprehensive zero-allocation error taxonomy for ASPRS LAS 1.0–1.4 decoding,
+/// VLR/EVLR & CRS parsing, point format validation, and canonical writing.
+@derive(Copy, Eq, Show)
+pub enum LasError {
+    /// File signature did not match the 4-byte ASCII magic `"LASF"` (`0x4C 0x41 0x53 0x46`).
+    InvalidMagic { b0: u8, b1: u8, b2: u8, b3: u8 }
+    /// LAS version is outside the supported ASPRS range `1.0..=1.4`.
+    UnsupportedVersion { major: u8, minor: u8 }
+    /// Input buffer ended before the required byte count was available.
+    Truncated { needed: u64, available: u64 }
+    /// Declared `header_size` is smaller than the specification minimum for this version.
+    InvalidHeaderSize { version_minor: u8, size: u16, min_size: u16 }
+    /// `offset_to_point_data` falls before the end of the Public Header Block or past EOF.
+    InvalidOffsetToPointData { offset: u32, min_offset: u64 }
+    /// Point Data Record Format has compression bit 7 (`>= 128`) set (LAZ compressed data).
+    CompressedLazUnsupported { raw_format: u8 }
+    /// Point Data Record Format ID is outside `0..=10` or unsupported by the LAS version.
+    InvalidPointFormat { format: u8 }
+    /// `point_data_record_length` is shorter than the fixed minimum size of the format.
+    PointRecordLengthTooSmall { format: u8, length: u16, min_length: u16 }
+    /// One of `x_scale_factor`, `y_scale_factor`, or `z_scale_factor` is `0.0`, `NaN`, or infinite.
+    InvalidScaleFactor
+    /// One of `x_offset`, `y_offset`, or `z_offset` is `NaN` or infinite.
+    InvalidOffset
+    /// A VLR header or payload extends beyond `offset_to_point_data` (or buffer end).
+    VlrOutOfBounds { index: u32, offset: u64, limit: u64 }
+    /// An EVLR header or payload extends beyond buffer end.
+    EvlrOutOfBounds { index: u32, offset: u64, limit: u64 }
+    /// `start_of_first_evlr` precedes the end of point data or exceeds buffer length.
+    InvalidEvlrOffset { start_of_first_evlr: u64, end_of_points: u64 }
+    /// Declared point data byte range extends past the end of the input buffer.
+    PointDataOutOfBounds { needed: u64, available: u64 }
+    /// Checked arithmetic overflow while computing record/file byte offsets.
+    IntegerOverflow
+    /// GeoTIFF GeoKeyDirectoryTag (34735) header version/revision did not match `1.1.{0|1}`.
+    InvalidGeoTiffHeader { version: u16, key_revision: u16, minor_revision: u16 }
+    /// GeoTIFF GeoKeyDirectoryTag (34735) payload was too short for its declared key count.
+    GeoTiffTruncated { needed: u64, available: u64 }
+    /// GeoTIFF key entry referenced an unknown TIFF tag location (expected `0`, `34736`, or `34737`).
+    GeoTiffInvalidLocation { key_id: u16, location: u16 }
+    /// GeoTIFF key entry offset/count exceeded the referenced params VLR buffer.
+    GeoTiffOutOfBounds { key_id: u16, offset: u64, needed: u64, available: u64 }
+    /// Return number or number of returns exceeded the format limit (`7` for 0–5, `15` for 6–10).
+    ReturnNumberOutOfRange { value: u8, max: u8 }
+    /// Scanner channel exceeded `3` (or was non-zero in legacy point formats 0–5).
+    ScannerChannelOutOfRange { value: u8 }
+    /// Classification exceeded `31` in legacy point formats 0–5.
+    ClassificationOutOfRange { value: u8, max: u8 }
+    /// World coordinate could not be represented as a signed 32-bit scaled integer.
+    CoordinateOutOfRange
+    /// Fixed-width LAS header or VLR ASCII string exceeded its field capacity (`16` or `32` bytes).
+    StringTooLong { len: u64, max: u64 }
+    /// Regular VLR payload exceeded the `u16::MAX` (`65535`) byte limit.
+    VlrPayloadTooLarge { len: u64 }
+    /// Point count exceeded `u32::MAX` for a LAS 1.0–1.3 file.
+    TooManyPointsForVersion { count: u64, version_minor: u8 }
+    /// Point `extra_bytes` slice length did not match the header's declared extra bytes per point.
+    ExtraBytesLengthMismatch { expected: u16, actual: u64 }
+    /// Requested feature (e.g., EVLRs, WKT CRS, extended point formats) requires a newer LAS version.
+    UnsupportedFeatureForVersion { version_minor: u8 }
+    /// Point optional fields (`gps_time`, `color`, `nir`, `waveform`) did not match the writer's format.
+    PointFormatMismatch { format: u8 }
+    /// Writer operation called out of sequence (e.g., adding a VLR after points or EVLRs were written).
+    InvalidWriterState
+}
+
+/// Zero-copy `[start .. start + len]` byte window into an external buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub len: u64
+}
+
+@inline(always)
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { start: 0u64, len: 0u64 }
+}
+
+@inline(always)
+pub fn ByteSpan.new(start: u64, len: u64) -> ByteSpan {
+    ByteSpan { start, len }
+}
+
+@inline(always)
+pub fn ByteSpan.end(s: ByteSpan) -> u64 {
+    s.start + s.len
+}
+
+@inline(always)
+pub fn ByteSpan.is_empty(s: ByteSpan) -> bool {
+    s.len == 0u64
+}
+
+@inline(always)
+pub fn ByteSpan.slice(s: ByteSpan, buf: [u8]) -> [u8] from { buf } {
+    buf[s.start..s.start + s.len]
+}
+
+// ---------------------------------------------------------------------------
+// Internal little-endian float & checked arithmetic helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn load_f32_le(buf: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(buf, at))
+}
+
+@inline(always)
+pub fn load_f64_le(buf: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(buf, at))
+}
+
+@inline(always)
+pub fn store_f64_le_slice(mut dst: [u8], at: u64, v: f64) {
+    std.bytes.store_u64_le_slice(mut dst, at, v.to_bits())
+}
+
+@inline(always)
+pub fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(v.to_bits())
+}
+
+@inline(always)
+pub fn push_f64_le(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_le(v.to_bits())
+}
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { LasError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { LasError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-width LAS ASCII string utilities (zero-alloc)
+// ---------------------------------------------------------------------------
+
+/// Length of the prefix of `raw` up to (and excluding) the first NUL byte (`0x00`).
+@inline(always)
+pub fn trim_nul_len(raw: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        if raw[i] == 0u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Borrow the NUL-trimmed prefix of `raw` without allocating.
+@inline(always)
+pub fn trim_nul_slice(raw: [u8]) -> [u8] from { raw } {
+    raw[0u64..trim_nul_len(raw)]
+}
+
+@inline(always)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Zero-allocation case-insensitive ASCII byte-slice comparison.
+@inline(always)
+pub fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Copy `src` bytes into a zero-padded 16-byte fixed LAS field (e.g., VLR `user_id`).
+pub fn copy_fixed_16(src: [u8]) -> [u8; 16] fails { LasError } {
+    if src.len() > 16u64 {
+        fail .StringTooLong { len: src.len(), max: 16u64 }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < src.len() {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Copy `src` bytes into a zero-padded 32-byte fixed LAS field (e.g., `system_identifier`).
+pub fn copy_fixed_32(src: [u8]) -> [u8; 32] fails { LasError } {
+    if src.len() > 32u64 {
+        fail .StringTooLong { len: src.len(), max: 32u64 }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < src.len() {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Read a 16-byte fixed array starting at `at` in `src`.
+@inline(always)
+pub fn read_fixed_16(src: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = src[at + i]
+        i += 1u64
+    }
+    out
+}
+
+/// Read a 32-byte fixed array starting at `at` in `src`.
+@inline(always)
+pub fn read_fixed_32(src: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = src[at + i]
+        i += 1u64
+    }
+    out
+}

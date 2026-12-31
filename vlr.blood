@@ -1,0 +1,592 @@
+/// Zero-allocation Variable Length Records (VLR, 54B header), Extended Variable
+/// Length Records (EVLR, 60B header for LAS 1.4), GeoTIFF `GeoKeyDirectoryTag`
+/// (record ID `34735`) + Double/ASCII param resolvers (`34736`/`34737`), and
+/// OGC WKT CRS (record ID `2112`) decoders.
+///
+/// Every view and iterator type is `@derive(Copy)` and operates directly over `[u8]`
+/// slices with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+namespace las_lidar
+
+/// Fixed VLR header size in bytes (ASPRS LAS 1.0–1.4).
+pub const VLR_HEADER_LEN: u64 = 54u64
+
+/// Fixed EVLR header size in bytes (ASPRS LAS 1.4).
+pub const EVLR_HEADER_LEN: u64 = 60u64
+
+/// Registered VLR `record_id` for OGC Math Transform WKT (`LASF_Projection`).
+pub const RECORD_ID_WKT_MATH_TRANSFORM: u16 = 2111u16
+
+/// Registered VLR `record_id` for OGC Coordinate System WKT (`LASF_Projection`).
+pub const RECORD_ID_WKT_CRS: u16 = 2112u16
+
+/// Registered VLR `record_id` for GeoTIFF `GeoKeyDirectoryTag` (`LASF_Projection`).
+pub const RECORD_ID_GEOTIFF_DIRECTORY: u16 = 34735u16
+
+/// Registered VLR `record_id` for GeoTIFF `GeoDoubleParamsTag` (`LASF_Projection`).
+pub const RECORD_ID_GEOTIFF_DOUBLE_PARAMS: u16 = 34736u16
+
+/// Registered VLR `record_id` for GeoTIFF `GeoAsciiParamsTag` (`LASF_Projection`).
+pub const RECORD_ID_GEOTIFF_ASCII_PARAMS: u16 = 34737u16
+
+/// Registered VLR `record_id` for ASPRS Extra Bytes (`LASF_Spec`).
+pub const RECORD_ID_EXTRA_BYTES: u16 = 4u16
+
+/// GeoTIFF GeoKey ID: `GTModelTypeGeoKey` (`1` = Projected, `2` = Geographic, `3` = Geocentric).
+pub const GEOKEY_GT_MODEL_TYPE: u16 = 1024u16
+
+/// GeoTIFF GeoKey ID: `GTRasterTypeGeoKey`.
+pub const GEOKEY_GT_RASTER_TYPE: u16 = 1025u16
+
+/// GeoTIFF GeoKey ID: `GeographicTypeGeoKey` (EPSG geographic 2D/3D CRS code).
+pub const GEOKEY_GEOGRAPHIC_CRS: u16 = 2048u16
+
+/// GeoTIFF GeoKey ID: `ProjectedCSTypeGeoKey` (EPSG projected CRS code).
+pub const GEOKEY_PROJECTED_CRS: u16 = 3072u16
+
+/// GeoTIFF GeoKey ID: `ProjLinearUnitsGeoKey`.
+pub const GEOKEY_PROJ_LINEAR_UNITS: u16 = 3076u16
+
+/// GeoTIFF GeoKey ID: `VerticalCSTypeGeoKey` (EPSG vertical CRS code).
+pub const GEOKEY_VERTICAL_CRS: u16 = 4096u16
+
+/// GeoTIFF GeoKey ID: `VerticalUnitsGeoKey`.
+pub const GEOKEY_VERTICAL_UNITS: u16 = 4099u16
+
+@inline(always)
+priv fn is_projection_user_id(user_id: [u8]) -> bool {
+    ascii_eq_ignore_case(trim_nul_slice(user_id), "LASF_Projection")
+}
+
+// ---------------------------------------------------------------------------
+// VlrView & VlrIter (54-byte header + zero-copy data slice)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single Variable Length Record (54B header + payload slice, 56 bytes).
+@derive(Copy, Eq)
+pub struct VlrView {
+    pub reserved: u16
+    pub record_id: u16
+    pub record_length: u16
+    pub user_id: [u8]
+    pub description: [u8]
+    pub data: [u8]
+}
+
+/// Return the NUL-trimmed ASCII `user_id` slice of `v` without allocating.
+@inline(always)
+pub fn VlrView.user_id_trimmed(v: VlrView) -> [u8] from { v } {
+    trim_nul_slice(v.user_id)
+}
+
+/// Return the NUL-trimmed ASCII `description` slice of `v` without allocating.
+@inline(always)
+pub fn VlrView.description_trimmed(v: VlrView) -> [u8] from { v } {
+    trim_nul_slice(v.description)
+}
+
+/// True if `v.user_id` is `"LASF_Projection"` (case-insensitive, NUL-trimmed).
+@inline(always)
+pub fn VlrView.is_projection(v: VlrView) -> bool {
+    is_projection_user_id(v.user_id)
+}
+
+/// True if `v` is an OGC WKT Coordinate Reference System VLR (`LASF_Projection` / `2112`).
+@inline(always)
+pub fn VlrView.is_wkt_crs(v: VlrView) -> bool {
+    v.is_projection() && v.record_id == RECORD_ID_WKT_CRS
+}
+
+/// True if `v` is a GeoTIFF `GeoKeyDirectoryTag` VLR (`LASF_Projection` / `34735`).
+@inline(always)
+pub fn VlrView.is_geotiff_directory(v: VlrView) -> bool {
+    v.is_projection() && v.record_id == RECORD_ID_GEOTIFF_DIRECTORY
+}
+
+/// True if `v` is a GeoTIFF `GeoDoubleParamsTag` VLR (`LASF_Projection` / `34736`).
+@inline(always)
+pub fn VlrView.is_geotiff_double_params(v: VlrView) -> bool {
+    v.is_projection() && v.record_id == RECORD_ID_GEOTIFF_DOUBLE_PARAMS
+}
+
+/// True if `v` is a GeoTIFF `GeoAsciiParamsTag` VLR (`LASF_Projection` / `34737`).
+@inline(always)
+pub fn VlrView.is_geotiff_ascii_params(v: VlrView) -> bool {
+    v.is_projection() && v.record_id == RECORD_ID_GEOTIFF_ASCII_PARAMS
+}
+
+/// True if `v` is any CRS VLR (WKT `2112` or GeoTIFF `34735..=34737`).
+@inline(always)
+pub fn VlrView.is_crs(v: VlrView) -> bool {
+    v.is_projection()
+        && (v.record_id == RECORD_ID_WKT_CRS
+            || (v.record_id >= RECORD_ID_GEOTIFF_DIRECTORY
+                && v.record_id <= RECORD_ID_GEOTIFF_ASCII_PARAMS))
+}
+
+/// Return the NUL-trimmed WKT CRS text bytes of `v` without allocating.
+@inline(always)
+pub fn VlrView.wkt_crs_bytes(v: VlrView) -> [u8] from { v } {
+    trim_nul_slice(v.data)
+}
+
+/// Zero-allocation streaming iterator over the VLRs of a LAS 1.0–1.4 file.
+@derive(Copy)
+pub struct VlrIter {
+    pub buf: [u8]
+    pub pos: u64
+    pub limit: u64
+    pub remaining: u32
+    pub index: u32
+}
+
+/// Construct a zero-allocation `VlrIter` positioned right after `header`.
+@inline(always)
+pub fn VlrIter.new(header: Header, data: [u8]) -> VlrIter from { data } {
+    let start: u64 = header.header_size.to_u64()
+    let raw_limit: u64 = header.offset_to_point_data.to_u64()
+    let limit: u64 = if raw_limit <= data.len() { raw_limit } else { data.len() }
+    let pos: u64 = if start <= limit { start } else { limit }
+    VlrIter {
+        buf: data,
+        pos,
+        limit,
+        remaining: header.number_of_vlrs,
+        index: 0u32,
+    }
+}
+
+/// Convenience helper: create a zero-allocation `VlrIter` for `h` over `data`.
+@inline(always)
+pub fn Header.vlrs(h: Header, data: [u8]) -> VlrIter from { data } {
+    VlrIter.new(h, data)
+}
+
+/// Remaining unread VLR count.
+@inline(always)
+pub fn VlrIter.len(it: VlrIter) -> u32 {
+    it.remaining
+}
+
+/// Yield the next validated zero-copy `VlrView`, advancing `it.pos`.
+pub fn VlrIter.next(mut it: VlrIter) -> Option<VlrView> from { it } fails { LasError } {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    if it.limit - it.pos < VLR_HEADER_LEN {
+        fail .VlrOutOfBounds { index: it.index, offset: it.pos, limit: it.limit }
+    }
+    let at: u64 = it.pos
+    let reserved: u16 = std.bytes.load_u16_le(it.buf, at)
+    let record_id: u16 = std.bytes.load_u16_le(it.buf, at + 18u64)
+    let record_length: u16 = std.bytes.load_u16_le(it.buf, at + 20u64)
+
+    let data_start: u64 = at + VLR_HEADER_LEN
+    let data_len: u64 = record_length.to_u64()
+    if it.limit - data_start < data_len {
+        fail .VlrOutOfBounds { index: it.index, offset: data_start, limit: it.limit }
+    }
+    let data_end: u64 = data_start + data_len
+    it.pos = data_end
+    it.remaining -= 1u32
+    it.index += 1u32
+
+    .Some(VlrView {
+        reserved,
+        record_id,
+        record_length,
+        user_id: it.buf[at + 2u64..at + 18u64],
+        description: it.buf[at + 22u64..at + 54u64],
+        data: it.buf[data_start..data_end],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// EvlrView & EvlrIter (60-byte header + zero-copy data slice, LAS 1.4)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single LAS 1.4 Extended Variable Length Record (60B header + payload, 64 bytes).
+@derive(Copy, Eq)
+pub struct EvlrView {
+    pub reserved: u16
+    pub record_id: u16
+    pub record_length: u64
+    pub user_id: [u8]
+    pub description: [u8]
+    pub data: [u8]
+}
+
+/// Return the NUL-trimmed ASCII `user_id` slice of `v` without allocating.
+@inline(always)
+pub fn EvlrView.user_id_trimmed(v: EvlrView) -> [u8] from { v } {
+    trim_nul_slice(v.user_id)
+}
+
+/// Return the NUL-trimmed ASCII `description` slice of `v` without allocating.
+@inline(always)
+pub fn EvlrView.description_trimmed(v: EvlrView) -> [u8] from { v } {
+    trim_nul_slice(v.description)
+}
+
+/// True if `v.user_id` is `"LASF_Projection"` (case-insensitive, NUL-trimmed).
+@inline(always)
+pub fn EvlrView.is_projection(v: EvlrView) -> bool {
+    is_projection_user_id(v.user_id)
+}
+
+/// True if `v` is an OGC WKT Coordinate Reference System EVLR (`LASF_Projection` / `2112`).
+@inline(always)
+pub fn EvlrView.is_wkt_crs(v: EvlrView) -> bool {
+    v.is_projection() && v.record_id == RECORD_ID_WKT_CRS
+}
+
+/// True if `v` is a GeoTIFF `GeoKeyDirectoryTag` EVLR (`LASF_Projection` / `34735`).
+@inline(always)
+pub fn EvlrView.is_geotiff_directory(v: EvlrView) -> bool {
+    v.is_projection() && v.record_id == RECORD_ID_GEOTIFF_DIRECTORY
+}
+
+/// True if `v` is a GeoTIFF `GeoDoubleParamsTag` EVLR (`LASF_Projection` / `34736`).
+@inline(always)
+pub fn EvlrView.is_geotiff_double_params(v: EvlrView) -> bool {
+    v.is_projection() && v.record_id == RECORD_ID_GEOTIFF_DOUBLE_PARAMS
+}
+
+/// True if `v` is a GeoTIFF `GeoAsciiParamsTag` EVLR (`LASF_Projection` / `34737`).
+@inline(always)
+pub fn EvlrView.is_geotiff_ascii_params(v: EvlrView) -> bool {
+    v.is_projection() && v.record_id == RECORD_ID_GEOTIFF_ASCII_PARAMS
+}
+
+/// True if `v` is any CRS EVLR (WKT `2112` or GeoTIFF `34735..=34737`).
+@inline(always)
+pub fn EvlrView.is_crs(v: EvlrView) -> bool {
+    v.is_projection()
+        && (v.record_id == RECORD_ID_WKT_CRS
+            || (v.record_id >= RECORD_ID_GEOTIFF_DIRECTORY
+                && v.record_id <= RECORD_ID_GEOTIFF_ASCII_PARAMS))
+}
+
+/// Return the NUL-trimmed WKT CRS text bytes of `v` without allocating.
+@inline(always)
+pub fn EvlrView.wkt_crs_bytes(v: EvlrView) -> [u8] from { v } {
+    trim_nul_slice(v.data)
+}
+
+/// Zero-allocation streaming iterator over the LAS 1.4 EVLRs following point data.
+@derive(Copy)
+pub struct EvlrIter {
+    pub buf: [u8]
+    pub pos: u64
+    pub limit: u64
+    pub remaining: u32
+    pub index: u32
+}
+
+/// Construct a zero-allocation `EvlrIter` positioned at `header.start_of_first_evlr`.
+/// For LAS 1.0–1.3 or files with no EVLRs, returns an empty iterator (`remaining == 0`).
+@inline(always)
+pub fn EvlrIter.new(header: Header, data: [u8]) -> EvlrIter from { data } {
+    if !header.has_evlrs() {
+        return EvlrIter {
+            buf: data,
+            pos: data.len(),
+            limit: data.len(),
+            remaining: 0u32,
+            index: 0u32,
+        }
+    }
+    let pos: u64 = if header.start_of_first_evlr <= data.len() {
+        header.start_of_first_evlr
+    } else {
+        data.len()
+    }
+    EvlrIter {
+        buf: data,
+        pos,
+        limit: data.len(),
+        remaining: header.number_of_evlrs,
+        index: 0u32,
+    }
+}
+
+/// Convenience helper: create a zero-allocation `EvlrIter` for `h` over `data`.
+@inline(always)
+pub fn Header.evlrs(h: Header, data: [u8]) -> EvlrIter from { data } {
+    EvlrIter.new(h, data)
+}
+
+/// Remaining unread EVLR count.
+@inline(always)
+pub fn EvlrIter.len(it: EvlrIter) -> u32 {
+    it.remaining
+}
+
+/// Yield the next validated zero-copy `EvlrView`, advancing `it.pos`.
+pub fn EvlrIter.next(mut it: EvlrIter) -> Option<EvlrView> from { it } fails { LasError } {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    if it.limit - it.pos < EVLR_HEADER_LEN {
+        fail .EvlrOutOfBounds { index: it.index, offset: it.pos, limit: it.limit }
+    }
+    let at: u64 = it.pos
+    let reserved: u16 = std.bytes.load_u16_le(it.buf, at)
+    let record_id: u16 = std.bytes.load_u16_le(it.buf, at + 18u64)
+    let record_length: u64 = std.bytes.load_u64_le(it.buf, at + 20u64)
+
+    let data_start: u64 = at + EVLR_HEADER_LEN
+    if it.limit - data_start < record_length {
+        fail .EvlrOutOfBounds { index: it.index, offset: data_start, limit: it.limit }
+    }
+    let data_end: u64 = data_start + record_length
+    it.pos = data_end
+    it.remaining -= 1u32
+    it.index += 1u32
+
+    .Some(EvlrView {
+        reserved,
+        record_id,
+        record_length,
+        user_id: it.buf[at + 2u64..at + 18u64],
+        description: it.buf[at + 28u64..at + 60u64],
+        data: it.buf[data_start..data_end],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// GeoTIFF GeoKeyDirectoryTag (record_id 34735) & WKT CRS (record_id 2112)
+// ---------------------------------------------------------------------------
+
+/// 8-byte header of a GeoTIFF `GeoKeyDirectoryTag` VLR (record ID `34735`).
+@derive(Copy, Eq, Show)
+pub struct GeoKeyHeader {
+    pub version: u16
+    pub key_revision: u16
+    pub minor_revision: u16
+    pub number_of_keys: u16
+}
+
+/// 8-byte entry inside a GeoTIFF `GeoKeyDirectoryTag` VLR.
+@derive(Copy, Eq, Show)
+pub struct GeoKeyEntry {
+    pub key_id: u16
+    pub tiff_tag_location: u16
+    pub count: u16
+    pub value_offset: u16
+}
+
+/// Zero-copy resolved value of a `GeoKeyEntry`.
+@derive(Copy, Eq)
+pub enum GeoKeyValue {
+    /// Inline `u16` short value (`tiff_tag_location == 0`).
+    Short(u16)
+    /// Slice of ASCII characters inside `GeoAsciiParamsTag` (`34737`), with trailing `|` trimmed.
+    Ascii([u8])
+    /// Index span into `GeoDoubleParamsTag` (`34736`, 8 bytes per `f64`).
+    DoubleSpan { start_index: u16, count: u16 }
+}
+
+/// Zero-allocation iterator over entries of a GeoTIFF `GeoKeyDirectoryTag` (`34735`) payload.
+@derive(Copy)
+pub struct GeoKeyIter {
+    pub buf: [u8]
+    pub header: GeoKeyHeader
+    pub pos: u64
+    pub remaining: u16
+}
+
+/// Parse and validate a GeoTIFF `GeoKeyDirectoryTag` (`34735`) payload.
+pub fn GeoKeyIter.parse(data: [u8]) -> GeoKeyIter from { data } fails { LasError } {
+    if data.len() < 8u64 {
+        fail .GeoTiffTruncated { needed: 8u64, available: data.len() }
+    }
+    let version: u16 = std.bytes.load_u16_le(data, 0u64)
+    let key_revision: u16 = std.bytes.load_u16_le(data, 2u64)
+    let minor_revision: u16 = std.bytes.load_u16_le(data, 4u64)
+    let number_of_keys: u16 = std.bytes.load_u16_le(data, 6u64)
+
+    if version != 1u16 || key_revision != 1u16 || minor_revision > 1u16 {
+        fail .InvalidGeoTiffHeader { version, key_revision, minor_revision }
+    }
+    let needed: u64 = 8u64 + number_of_keys.to_u64() * 8u64
+    if data.len() < needed {
+        fail .GeoTiffTruncated { needed, available: data.len() }
+    }
+    GeoKeyIter {
+        buf: data,
+        header: GeoKeyHeader { version, key_revision, minor_revision, number_of_keys },
+        pos: 8u64,
+        remaining: number_of_keys,
+    }
+}
+
+/// Yield the next 8-byte `GeoKeyEntry` in zero allocations.
+@inline(always)
+pub fn GeoKeyIter.next(mut it: GeoKeyIter) -> Option<GeoKeyEntry> {
+    if it.remaining == 0u16 {
+        return .None
+    }
+    let at: u64 = it.pos
+    let entry: GeoKeyEntry = GeoKeyEntry {
+        key_id: std.bytes.load_u16_le(it.buf, at),
+        tiff_tag_location: std.bytes.load_u16_le(it.buf, at + 2u64),
+        count: std.bytes.load_u16_le(it.buf, at + 4u64),
+        value_offset: std.bytes.load_u16_le(it.buf, at + 6u64),
+    }
+    it.pos = at + 8u64
+    it.remaining -= 1u16
+    .Some(entry)
+}
+
+/// Resolve a `GeoKeyEntry` against optional `GeoDoubleParamsTag` (`34736`) and
+/// `GeoAsciiParamsTag` (`34737`) VLR payloads without allocating.
+pub fn resolve_geokey_value(
+    entry: GeoKeyEntry,
+    double_params: [u8],
+    ascii_params: [u8],
+) -> GeoKeyValue from { ascii_params } fails { LasError } {
+    if entry.tiff_tag_location == 0u16 {
+        return .Short(entry.value_offset)
+    }
+    if entry.tiff_tag_location == RECORD_ID_GEOTIFF_DOUBLE_PARAMS {
+        let start_bytes: u64 = entry.value_offset.to_u64() * 8u64
+        let needed: u64 = start_bytes + entry.count.to_u64() * 8u64
+        if needed > double_params.len() {
+            fail .GeoTiffOutOfBounds {
+                key_id: entry.key_id,
+                offset: start_bytes,
+                needed,
+                available: double_params.len(),
+            }
+        }
+        return .DoubleSpan { start_index: entry.value_offset, count: entry.count }
+    }
+    if entry.tiff_tag_location == RECORD_ID_GEOTIFF_ASCII_PARAMS {
+        let start: u64 = entry.value_offset.to_u64()
+        let end: u64 = start + entry.count.to_u64()
+        if end > ascii_params.len() {
+            fail .GeoTiffOutOfBounds {
+                key_id: entry.key_id,
+                offset: start,
+                needed: end,
+                available: ascii_params.len(),
+            }
+        }
+        // GeoTIFF ASCII strings are delimited by trailing `|` (0x7C) or NUL.
+        let trim_end: u64 = end
+        while trim_end > start
+            && (ascii_params[trim_end - 1u64] == 124u8 || ascii_params[trim_end - 1u64] == 0u8)
+        {
+            trim_end -= 1u64
+        }
+        return .Ascii(ascii_params[start..trim_end])
+    }
+    fail .GeoTiffInvalidLocation { key_id: entry.key_id, location: entry.tiff_tag_location }
+}
+
+/// Read the `elem_index`-th `f64` from a `GeoDoubleParamsTag` (`34736`) payload at `start_index`.
+@inline(always)
+pub fn read_geotiff_double(
+    double_params: [u8],
+    start_index: u16,
+    elem_index: u16,
+) -> f64 fails { LasError } {
+    let idx: u64 = start_index.to_u64() + elem_index.to_u64()
+    let byte_off: u64 = idx * 8u64
+    if byte_off + 8u64 > double_params.len() {
+        fail .GeoTiffOutOfBounds {
+            key_id: RECORD_ID_GEOTIFF_DOUBLE_PARAMS,
+            offset: byte_off,
+            needed: byte_off + 8u64,
+            available: double_params.len(),
+        }
+    }
+    load_f64_le(double_params, byte_off)
+}
+
+/// Search a `GeoKeyDirectoryTag` (`34735`) payload for an inline `u16` short key `key_id`.
+pub fn find_geokey_short(dir_data: [u8], key_id: u16) -> Option<u16> fails { LasError } {
+    let it: GeoKeyIter = GeoKeyIter.parse(dir_data)?
+    loop {
+        let .Some(e) = it.next() else { break }
+        if e.key_id == key_id && e.tiff_tag_location == 0u16 {
+            return .Some(e.value_offset)
+        }
+    }
+    .None
+}
+
+/// Extract the EPSG `ProjectedCSTypeGeoKey` (`3072`) from a GeoTIFF directory payload.
+@inline(always)
+pub fn geotiff_projected_crs(dir_data: [u8]) -> Option<u16> fails { LasError } {
+    find_geokey_short(dir_data, GEOKEY_PROJECTED_CRS)?
+}
+
+/// Extract the EPSG `GeographicTypeGeoKey` (`2048`) from a GeoTIFF directory payload.
+@inline(always)
+pub fn geotiff_geographic_crs(dir_data: [u8]) -> Option<u16> fails { LasError } {
+    find_geokey_short(dir_data, GEOKEY_GEOGRAPHIC_CRS)?
+}
+
+/// Extract the EPSG `VerticalCSTypeGeoKey` (`4096`) from a GeoTIFF directory payload.
+@inline(always)
+pub fn geotiff_vertical_crs(dir_data: [u8]) -> Option<u16> fails { LasError } {
+    find_geokey_short(dir_data, GEOKEY_VERTICAL_CRS)?
+}
+
+/// Extract `GTModelTypeGeoKey` (`1024`) from a GeoTIFF directory payload.
+@inline(always)
+pub fn geotiff_model_type(dir_data: [u8]) -> Option<u16> fails { LasError } {
+    find_geokey_short(dir_data, GEOKEY_GT_MODEL_TYPE)?
+}
+
+/// Scan VLRs (and LAS 1.4 EVLRs) in zero allocations and return the first OGC WKT CRS
+/// (`LASF_Projection`, record ID `2112`) byte slice (NUL-trimmed), if present.
+pub fn find_wkt_crs(header: Header, data: [u8]) -> Option<[u8]> from { data } fails { LasError } {
+    let vit: VlrIter = VlrIter.new(header, data)
+    loop {
+        let .Some(v) = vit.next()? else { break }
+        if v.is_wkt_crs() {
+            let end: u64 = vit.pos
+            let start: u64 = end - v.record_length.to_u64()
+            return .Some(trim_nul_slice(data[start..end]))
+        }
+    }
+    let eit: EvlrIter = EvlrIter.new(header, data)
+    loop {
+        let .Some(ev) = eit.next()? else { break }
+        if ev.is_wkt_crs() {
+            let end: u64 = eit.pos
+            let start: u64 = end - ev.record_length
+            return .Some(trim_nul_slice(data[start..end]))
+        }
+    }
+    .None
+}
+
+/// Scan VLRs (and LAS 1.4 EVLRs) in zero allocations and return a parsed `GeoKeyIter`
+/// for the first GeoTIFF `GeoKeyDirectoryTag` (`LASF_Projection`, record ID `34735`).
+pub fn find_geotiff_directory(
+    header: Header,
+    data: [u8],
+) -> Option<GeoKeyIter> from { data } fails { LasError } {
+    let vit: VlrIter = VlrIter.new(header, data)
+    loop {
+        let .Some(v) = vit.next()? else { break }
+        if v.is_geotiff_directory() {
+            let end: u64 = vit.pos
+            let start: u64 = end - v.record_length.to_u64()
+            return .Some(GeoKeyIter.parse(data[start..end])?)
+        }
+    }
+    let eit: EvlrIter = EvlrIter.new(header, data)
+    loop {
+        let .Some(ev) = eit.next()? else { break }
+        if ev.is_geotiff_directory() {
+            let end: u64 = eit.pos
+            let start: u64 = end - ev.record_length
+            return .Some(GeoKeyIter.parse(data[start..end])?)
+        }
+    }
+    .None
+}
