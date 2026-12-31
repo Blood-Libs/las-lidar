@@ -1,5 +1,9 @@
 # `las_lidar` (`Blood-Libs/las-lidar`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/las-lidar@v0.1.0 --name las_lidar` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) zero-allocation binary codec for **ASPRS LAS 1.0–1.4 (LiDAR Geospatial Point Cloud)** —
 Public Header Block (227B / 235B / 375B), zero-copy VLRs & LAS 1.4 EVLRs with GeoTIFF `GeoKeyDirectoryTag` (`34735`)
 and OGC WKT CRS (`2112`) decoders, all Point Data Record Formats `0..=10` with zero-allocation `PointIter`, and
@@ -83,6 +87,27 @@ blood lint
 blood test --engine vm
 blood test --engine native
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `las` 0.11.3 using identical fixtures, identical FNV-1a 64-bit output checksums (`14925137580266170647`), ABBA interleaving, and `5×` liveness gates. Full harness and all 148 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 146-las-lidar Benchmark Workload (ASPRS LAS 1.2 & 1.4 LiDAR Point Cloud Decode)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.083 ms/call | 0.240 ms/call | **Blood 2.91× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1872 KiB | 2460 KiB | -24% |
+| **Native ELF binary** (stripped release) | 150.1 KiB | 372.1 KiB | -60% |
+| **Release build time** (cold) | 2.2s | 7.6s | 3.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.092 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 9.8 KiB / **4.1 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 6.7 KiB / **3.6 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=35 executed=35 passed=35 failed=0 skipped=0 refused=0` (0.89s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.91× faster natively** (`0.083 ms` vs `0.240 ms`) and Blood runs **100% freestanding in WASM32** (`0.092 ms`, `3.6 KiB` `Oz` gz, `0` host imports), whereas `las` 0.11.3 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -60% native ELF, and -24% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
