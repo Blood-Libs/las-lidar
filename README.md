@@ -1,8 +1,18 @@
 # `las_lidar` (`Blood-Libs/las-lidar`)
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/las-lidar@v0.1.0 --name las_lidar` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/las-lidar/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/las-lidar/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/las-lidar@v0.1.0 --name las_lidar`
+> **Docs & Benchmarks:** [blood-libs.github.io/las-lidar/](https://blood-libs.github.io/las-lidar/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Geospatial, Geometry & 3D
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.083 ms | 0.240 ms | **Blood 2.91× faster** |
+| WASM32 `Oz` gz | 3.6 KiB | N/A (bindgen) | Blood only |
+| Native ELF / RSS | 150.1 KiB / 1872 KiB | 372.1 KiB / 2460 KiB | -60% ELF |
+| LLVM Tests | 35/35 passed (0.89s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood (`v0.0.26`) zero-allocation binary codec for **ASPRS LAS 1.0–1.4 (LiDAR Geospatial Point Cloud)** —
 Public Header Block (227B / 235B / 375B), zero-copy VLRs & LAS 1.4 EVLRs with GeoTIFF `GeoKeyDirectoryTag` (`34735`)
