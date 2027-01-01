@@ -1,7 +1,7 @@
 # `las_lidar` (`Blood-Libs/las-lidar`)
 
 <!-- blood-libs:header:start -->
-<p align="left"><a href="https://github.com/Blood-Libs/las-lidar/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/las-lidar/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+<p align="left"><a href="https://github.com/Blood-Libs/las-lidar/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/las-lidar/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"> <a href="https://nerdofertas.com/"><img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/sponsor-nerd-ofertas.svg" alt="sponsor: Nerd Ofertas"></a></p>
 
 > **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/las-lidar@v0.1.0 --name las_lidar`
 > **Docs & Benchmarks:** [blood-libs.github.io/las-lidar/](https://blood-libs.github.io/las-lidar/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Geospatial, Geometry & 3D
@@ -118,6 +118,22 @@ Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3
 
 > **Honest note:** **Blood is 2.91× faster natively** (`0.083 ms` vs `0.240 ms`) and Blood runs **100% freestanding in WASM32** (`0.092 ms`, `3.6 KiB` `Oz` gz, `0` host imports), whereas `las` 0.11.3 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -60% native ELF, and -24% Peak RSS.
 <!-- blood-libs:benchmarks:end -->
+
+<!-- blood-libs:sponsor:start -->
+## Sponsor
+
+<p align="center">
+  <a href="https://nerdofertas.com/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/sponsor-strip-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/sponsor-strip-light.svg">
+      <img alt="Maintained and sponsored by Nerd Ofertas (nerdofertas.com)" src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/sponsor-strip-light.svg" width="100%">
+    </picture>
+  </a>
+</p>
+
+Maintained and sponsored by [Nerd Ofertas](https://nerdofertas.com/).
+<!-- blood-libs:sponsor:end -->
 
 ## License
 
