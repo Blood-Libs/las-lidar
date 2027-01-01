@@ -1,0 +1,26 @@
+# las-lidar (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc ASPRS LAS 1.0-1.4 LiDAR geospatial point-cloud codec: Point Formats 0-10, VLR/EVLR, GeoTIFF GeoKeyDirectory, WKT CRS & canonical writer
+
+- Version: v0.1.0
+- Package name: las_lidar
+- Install: `blood pkg add github:Blood-Libs/las-lidar@v0.1.0 --name las_lidar`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Geospatial & Geometry
+- Repository: https://github.com/Blood-Libs/las-lidar
+- Docs: https://blood-libs.github.io/las-lidar/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.083 ms vs Rust 0.240 ms (2.91x Rust/Blood)
+- WASM32: Blood 0.092 ms (Rust N/A freestanding)
+- Native ELF: Blood 150.1 KiB vs Rust 372.1 KiB (-60%)
+- Peak RSS: Blood 1872 KiB vs Rust 2460 KiB (-24%)
+
+## Modules (5 source files, 4145 LOC, 25 pub fn)
+- `error.blood` (251 LOC, 14 pub fn, 2 pub types)
+- `header.blood` (816 LOC, 2 pub fn, 17 pub types)
+- `point.blood` (582 LOC, 0 pub fn, 8 pub types)
+- `vlr.blood` (592 LOC, 9 pub fn, 23 pub types)
+- `writer.blood` (582 LOC, 0 pub fn, 2 pub types)
