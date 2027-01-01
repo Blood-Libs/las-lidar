@@ -24,3 +24,6 @@
 - `point.blood` (582 LOC, 0 pub fn, 8 pub types)
 - `vlr.blood` (592 LOC, 9 pub fn, 23 pub types)
 - `writer.blood` (582 LOC, 0 pub fn, 2 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
